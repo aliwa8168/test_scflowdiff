@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10,<3.12"
 license = {text = "LicenseRef-Pending"}
 dependencies = [
+  "filelock>=3",
   "h5py>=3.10",
   "joblib==1.5.3",
   "muon>=0.1.7,<0.2",
@@ -35,6 +36,7 @@ scflowdiff-run-translation = "scflowdiff.cli.run_translation:main"
 scflowdiff-run-immune-age = "scflowdiff.cli.run_immune_age:main"
 scflowdiff-run-immune-age-pipeline = "scflowdiff.cli.run_immune_age_pipeline:main"
 scflowdiff-train-datp = "scflowdiff.cli.train_datp:main"
+scflowdiff-run-scheme1 = "scflowdiff.cli.run_scheme1:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

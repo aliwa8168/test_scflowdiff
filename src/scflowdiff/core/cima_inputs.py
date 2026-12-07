@@ -1,15 +1,38 @@
 """Shared input conventions for CIMA cell encoding."""
 
+import hashlib
+import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import h5py
 import numpy as np
 import pandas as pd
+from filelock import FileLock
 from scipy import sparse
 
 
 def canonical_cell_types(values):
     return np.char.replace(np.asarray(values, dtype=str), " ", "_")
+
+
+def read_obs_column(obs: h5py.Group, key: str) -> np.ndarray:
+    node = obs[key]
+    if isinstance(node, h5py.Group):
+        categories = node["categories"]
+        labels = (
+            categories.asstr()[:] if h5py.check_string_dtype(categories.dtype) else categories[:]
+        )
+        return pd.Categorical.from_codes(node["codes"][:], categories=labels).to_numpy()
+    return node.asstr()[:] if h5py.check_string_dtype(node.dtype) else node[:]
+
+
+def canonical_sex(values: np.ndarray) -> np.ndarray:
+    labels = pd.Series(values).astype("string").str.strip().str.lower()
+    normalized = labels.map({"f": "female", "female": "female", "m": "male", "male": "male"})
+    if normalized.isna().any():
+        raise ValueError(f"Unrecognized sex labels: {labels[normalized.isna()].unique().tolist()}")
+    return normalized.to_numpy(dtype=str)
 
 
 def check_paired_rows(handle):
@@ -78,3 +101,37 @@ def read_rna_counts(path: Path, cell_ids, genes):
                 raise ValueError("RNA counts layer contains invalid UMI values")
             blocks.append(block)
     return sparse.vstack(blocks, format="csr")[restore]
+
+
+def aligned_rna_counts(path, cell_ids, genes, cache_dir):
+    """Reuse the CSR for the same raw file and ordered cell/gene coordinates."""
+    if cache_dir is None:
+        return read_rna_counts(path, cell_ids, genes)
+
+    path = Path(path).resolve()
+    stat = path.stat()
+    identity = [
+        str(path),
+        stat.st_dev,
+        stat.st_ino,
+        stat.st_size,
+        stat.st_mtime_ns,
+        stat.st_ctime_ns,
+        list(cell_ids),
+        list(genes),
+    ]
+    key = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    entry = cache_dir / key
+    fields = ("data", "indices", "indptr")
+    with FileLock(cache_dir / f"{key}.lock"):
+        if not entry.is_dir():
+            matrix = read_rna_counts(path, cell_ids, genes)
+            with TemporaryDirectory(dir=cache_dir) as staging:
+                for field in fields:
+                    np.save(Path(staging) / f"{field}.npy", getattr(matrix, field))
+                Path(staging).rename(entry)
+            return matrix
+
+    arrays = tuple(np.load(entry / f"{field}.npy", mmap_mode="r") for field in fields)
+    return sparse.csr_matrix(arrays, shape=(len(cell_ids), len(genes)), copy=False)

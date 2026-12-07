@@ -1,4 +1,4 @@
-"""Predict-only use of frozen 500-feature RNA and Fusion immune-age clocks."""
+"""Prediction with frozen 500-feature RNA, ATAC and Fusion clocks."""
 
 from __future__ import annotations
 

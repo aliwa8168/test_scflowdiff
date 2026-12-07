@@ -11,7 +11,9 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from .clocks import predict_immune_age
+from scflowdiff.core.cima_inputs import canonical_sex, read_obs_column
+
+from .clocks import age_metrics, make_fusion_frame, predict_immune_age
 from .datp import (
     fit_datp_bundle,
     load_datp,
@@ -21,38 +23,24 @@ from .datp import (
 from .pipeline import _resolve, load_immune_age_config
 
 
-def _read_h5ad_column(path: Path, key: str) -> np.ndarray:
-    with h5py.File(path, "r") as handle:
-        node = handle[f"obs/{key}"]
-        if isinstance(node, h5py.Group):
-            categories = np.asarray(
-                [x.decode() if isinstance(x, bytes) else str(x) for x in node["categories"][:]],
-                dtype=object,
-            )
-            codes = np.asarray(node["codes"][:], dtype=np.int64)
-            return np.asarray([categories[x] if x >= 0 else "" for x in codes])
-        values = node[:]
-    if values.dtype.kind in {"S", "O", "U"}:
-        return np.asarray([x.decode() if isinstance(x, bytes) else str(x) for x in values])
-    return np.asarray(values)
-
-
-def external_donor_metadata(config: dict[str, Any], root: Path, cohort: str) -> pd.DataFrame:
+def external_donor_metadata(
+    config: dict[str, Any], root: Path, cohort: str, *, include_age: bool = True
+) -> pd.DataFrame:
     spec = config["external_cohorts"][cohort]
-    path = _resolve(root, spec["path"]).resolve()
-    donor = _read_h5ad_column(path, spec["donor_key"]).astype(str)
-    sex = np.char.lower(_read_h5ad_column(path, spec["sex_key"]).astype(str))
-    sex = np.where(np.isin(sex, ["f", "female"]), "female", "male")
-    age = _read_h5ad_column(path, spec["age_key"]).astype(float)
-    frame = pd.DataFrame({"sample_id": donor, "sex": sex, "chronological_age": age})
-    grouped = frame.groupby("sample_id", sort=False).agg(
-        sex=("sex", "first"), chronological_age=("chronological_age", "first")
-    )
-    inconsistent = frame.groupby("sample_id").agg(
-        {"sex": "nunique", "chronological_age": "nunique"}
-    )
-    if (inconsistent > 1).any().any():
+    with h5py.File(_resolve(root, spec["path"]), "r") as handle:
+        obs = handle["obs"]
+        frame = pd.DataFrame(
+            {
+                "sample_id": read_obs_column(obs, spec["donor_key"]).astype(str),
+                "sex": canonical_sex(read_obs_column(obs, spec["sex_key"])),
+            }
+        )
+        if include_age:
+            frame["chronological_age"] = read_obs_column(obs, spec["age_key"]).astype(float)
+    by_donor = frame.groupby("sample_id", sort=False)
+    if by_donor.nunique().gt(1).any().any():
         raise ValueError(f"{cohort} donor metadata are inconsistent across cells")
+    grouped = by_donor.first()
     if len(grouped) != int(spec["expected_donors"]):
         raise ValueError(
             f"{cohort} expected {spec['expected_donors']} donors, found {len(grouped)}"
@@ -60,21 +48,23 @@ def external_donor_metadata(config: dict[str, Any], root: Path, cohort: str) -> 
     return grouped
 
 
-def paired_test_donor_metadata(config: dict[str, Any], root: Path) -> pd.DataFrame:
+def paired_test_donor_metadata(
+    config: dict[str, Any], root: Path, *, include_age: bool = True
+) -> pd.DataFrame:
     """Return the frozen CIMA78 sealed-test donor contract without reading the H5MU."""
     frames = []
     for sex in ("female", "male"):
+        columns = ["sample_id", "sex", "benchmark_split"]
+        if include_age:
+            columns.append("age_numeric")
         split = pd.read_csv(
             _resolve(root, config["sexes"][sex]["split_csv"]),
             dtype={"sample_id": str},
+            usecols=columns,
         )
-        required = {"sample_id", "age_numeric", "sex", "benchmark_split"}
-        if missing := required.difference(split.columns):
-            raise ValueError(f"{sex} split is missing {sorted(missing)}")
-        sealed = split.loc[
-            split["benchmark_split"].eq("sealed_test"),
-            ["sample_id", "sex", "age_numeric"],
-        ].copy()
+        sealed = split.loc[split["benchmark_split"].eq("sealed_test")].drop(
+            columns="benchmark_split"
+        )
         expected = int(config["sexes"][sex]["sealed_test"])
         if len(sealed) != expected or sealed["sample_id"].duplicated().any():
             raise ValueError(
@@ -93,6 +83,10 @@ def paired_test_donor_metadata(config: dict[str, Any], root: Path) -> pd.DataFra
 
 def output_root(config: dict[str, Any], root: Path) -> Path:
     return _resolve(root, config["output_root"]).resolve()
+
+
+def weights_root(config: dict[str, Any], root: Path) -> Path:
+    return _resolve(root, config.get("weights_root", config["output_root"]))
 
 
 def preflight(config_path: str | Path, repository_root: str | Path) -> dict[str, Any]:
@@ -131,22 +125,23 @@ def preflight(config_path: str | Path, repository_root: str | Path) -> dict[str,
         if cohort.get("transform_contract"):
             required.append(_resolve(root, cohort["transform_contract"]))
     missing = [str(path) for path in required if not path.is_file()]
+    if missing:
+        raise FileNotFoundError("\n".join(missing))
     paired_columns: dict[str, list[str]] = {}
     paired_path = _resolve(root, config["dataset_path"])
-    if paired_path.is_file():
-        paired_contract = {
-            "rna": ["sample_id", "cell_type", "sex_standardized"],
-            "atac": ["sample_id", "cell_type", "sex"],
-        }
-        with h5py.File(paired_path, "r") as handle:
-            for modality, expected in paired_contract.items():
-                obs = handle[f"mod/{modality}/obs"]
-                absent = [key for key in expected if key not in obs]
-                if absent:
-                    raise KeyError(f"Paired {modality} obs is missing source fields: {absent}")
-                paired_columns[modality] = expected
+    paired_contract = {
+        "rna": ["sample_id", "cell_type", "sex_standardized"],
+        "atac": ["sample_id", "cell_type", "sex"],
+    }
+    with h5py.File(paired_path, "r") as handle:
+        for modality, expected in paired_contract.items():
+            obs = handle[f"mod/{modality}/obs"]
+            absent = [key for key in expected if key not in obs]
+            if absent:
+                raise KeyError(f"Paired {modality} obs is missing source fields: {absent}")
+            paired_columns[modality] = expected
     metadata = {
-        name: {"donors": len(external_donor_metadata(config, root, name))}
+        name: {"donors": len(external_donor_metadata(config, root, name, include_age=False))}
         for name in config["external_cohorts"]
     }
     result = {
@@ -155,8 +150,6 @@ def preflight(config_path: str | Path, repository_root: str | Path) -> dict[str,
         "external_cohorts": metadata,
         "paired_source_columns": paired_columns,
     }
-    if missing:
-        raise FileNotFoundError(json.dumps(result, indent=2))
     return result
 
 
@@ -183,7 +176,11 @@ def train_datp(config: dict[str, Any], root: Path, *, sex: str, direction: str) 
         "global_components": parameters["global_pca_components"],
         "local_components": parameters["local_pca_components"],
     }
-    latent, lookup = load_flow_latent(latent_path, direction=direction)
+    latent, lookup = load_flow_latent(
+        latent_path,
+        direction=direction,
+        min_cells=config["flow_latent"]["min_cells_per_donor_cell_type"],
+    )
     bundle = fit_datp_bundle(
         source,
         target,
@@ -214,13 +211,13 @@ def predict_external_target(
     base = output_root(config, root) / direction / sex
     source_path = base / f"external/{cohort}/real_{modality}_candidates.parquet"
     latent_path = base / f"external/{cohort}/flow_latent.npz"
-    output_model = base / "datp/datp.joblib"
-    pretrained_model = (
-        root / "pretrained/downstream/immune_age/seed42/datp" / direction / sex / "datp.joblib"
-    )
-    model_path = output_model if output_model.is_file() else pretrained_model
+    model_path = weights_root(config, root) / direction / sex / "datp/datp.joblib"
     source = pd.read_parquet(source_path)
-    latent, lookup = load_flow_latent(latent_path, direction=direction)
+    latent, lookup = load_flow_latent(
+        latent_path,
+        direction=direction,
+        min_cells=config["flow_latent"]["min_cells_per_donor_cell_type"],
+    )
     prediction = predict_targeted_modality(
         load_datp(model_path),
         source,
@@ -254,19 +251,19 @@ def predict_paired_target(config: dict[str, Any], root: Path, *, sex: str, direc
     paired = base / "paired/cima78"
     source_path = _paired_candidate_path(config, root, sex=sex, modality=source_modality)
     latent_path = paired / "flow_latent.npz"
-    output_model = base / "datp/datp.joblib"
-    pretrained_model = (
-        root / "pretrained/downstream/immune_age/seed42/datp" / direction / sex / "datp.joblib"
-    )
-    model_path = output_model if output_model.is_file() else pretrained_model
+    model_path = weights_root(config, root) / direction / sex / "datp/datp.joblib"
     source = pd.read_parquet(source_path)
-    expected = paired_test_donor_metadata(config, root)
+    expected = paired_test_donor_metadata(config, root, include_age=False)
     expected_donors = expected.index[expected["sex"].eq(sex)].astype(str).tolist()
     source.index = source.index.astype(str)
     if set(source.index) != set(expected_donors) or len(source) != len(expected_donors):
         raise ValueError(f"{direction}/{sex} source candidates do not match CIMA78")
     source = source.loc[expected_donors]
-    latent, lookup = load_flow_latent(latent_path, direction=direction)
+    latent, lookup = load_flow_latent(
+        latent_path,
+        direction=direction,
+        min_cells=config["flow_latent"]["min_cells_per_donor_cell_type"],
+    )
     prediction = predict_targeted_modality(
         load_datp(model_path),
         source,
@@ -281,22 +278,29 @@ def predict_paired_target(config: dict[str, Any], root: Path, *, sex: str, direc
 
 
 def _metrics(truth: np.ndarray, prediction: np.ndarray) -> dict[str, float | int | None]:
-    error = prediction - truth
-    denominator = np.sum((truth - truth.mean()) ** 2)
-    correlation = (
-        float(np.corrcoef(truth, prediction)[0, 1])
-        if len(truth) >= 3 and np.std(prediction) > 1e-12
-        else None
-    )
+    values = age_metrics(truth, prediction)
     return {
-        "n": len(truth),
-        "MAE": float(np.mean(np.abs(error))),
-        "median_AE": float(np.median(np.abs(error))),
-        "RMSE": float(np.sqrt(np.mean(error**2))),
-        "Pearson_R": correlation,
-        "R2": float(1 - np.sum(error**2) / denominator) if denominator > 0 else None,
-        "prediction_SD": float(np.std(prediction)),
+        "n": values["donors"],
+        "MAE": values["mae"],
+        "median_AE": values["median_ae"],
+        "RMSE": values["rmse"],
+        "Pearson_R": values["pearson_r"]
+        if len(truth) >= 3 and np.isfinite(values["pearson_r"])
+        else None,
+        "R2": values["r2"] if np.isfinite(values["r2"]) else None,
+        "prediction_SD": values["prediction_sd"],
     }
+
+
+def _predicted_fusion(
+    source: pd.DataFrame, predicted: pd.DataFrame, direction: str
+) -> pd.DataFrame:
+    if direction == "atac_to_rna":
+        return make_fusion_frame(predicted, source)
+    fusion = make_fusion_frame(source, predicted)
+    if "Missing__CD8_Naïve" in source:
+        fusion["Missing__ATAC__CD8_Naïve"] = source["Missing__CD8_Naïve"]
+    return fusion
 
 
 def evaluate_external_age(config: dict[str, Any], root: Path, *, direction: str) -> dict[str, Any]:
@@ -313,11 +317,7 @@ def evaluate_external_age(config: dict[str, Any], root: Path, *, direction: str)
         source_modality = config["directions"][direction]["source_modality"]
         source = pd.read_parquet(base / f"real_{source_modality}_candidates.parquet").loc[donors]
         predicted = pd.read_parquet(prediction_path).loc[donors]
-        fusion = pd.concat(
-            [source, predicted] if direction == "rna_to_atac" else [predicted, source], axis=1
-        )
-        if direction == "rna_to_atac" and "Missing__CD8_Naïve" in source:
-            fusion["Missing__ATAC__CD8_Naïve"] = source["Missing__CD8_Naïve"]
+        fusion = _predicted_fusion(source, predicted, direction)
         clock_root = _resolve(root, config["clock_root"]) / sex
         baseline_clock = config["directions"][direction]["baseline_clock"]
         clock_paths = {
@@ -450,14 +450,9 @@ def evaluate_paired_age(config: dict[str, Any], root: Path, *, direction: str) -
         source = source.loc[donors]
         predicted = predicted.loc[donors]
         real_target = real_target.loc[donors]
-        if direction == "rna_to_atac":
-            predicted_fusion = pd.concat([source, predicted], axis=1)
-            real_fusion = pd.concat([source, real_target], axis=1)
-            if "Missing__CD8_Naïve" in source:
-                predicted_fusion["Missing__ATAC__CD8_Naïve"] = source["Missing__CD8_Naïve"]
-        else:
-            predicted_fusion = pd.concat([predicted, source], axis=1)
-            real_fusion = pd.concat([real_target, source], axis=1)
+        predicted_fusion = _predicted_fusion(source, predicted, direction)
+        rna, atac = (source, real_target) if direction == "rna_to_atac" else (real_target, source)
+        real_fusion = make_fusion_frame(rna, atac)
         clock_root = _resolve(root, config["clock_root"]) / sex
         baseline_clock = direction_spec["baseline_clock"]
         clock_paths = {

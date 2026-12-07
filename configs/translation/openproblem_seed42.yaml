@@ -38,6 +38,7 @@ feature_contract:
   feature_sampling: false
   cell_sampling: false
 evaluation:
+  batch_size: 32
   split: test
   cell_sampling: false
   feature_sampling: false

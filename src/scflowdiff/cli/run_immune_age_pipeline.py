@@ -50,6 +50,10 @@ def main() -> None:
             "all",
         ),
     )
+    parser.add_argument(
+        "--weights-root", type=Path, help="Model directory for paired_all inference"
+    )
+    parser.add_argument("--output-root", type=Path, help="Directory for run artifacts")
     parser.add_argument("--sex", choices=("female", "male", "both"), default="both")
     parser.add_argument(
         "--direction", choices=("rna_to_atac", "atac_to_rna", "both"), default="both"
@@ -59,10 +63,13 @@ def main() -> None:
         action="store_true",
         help="Parallelize sex-specific backbones and independent DATP/prediction/evaluation jobs",
     )
-    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     root = args.repository_root.resolve()
     config = load_immune_age_config(args.config)
+    if args.weights_root is not None and args.stage != "paired_all":
+        parser.error("--weights-root applies to paired_all")
+    if args.output_root is not None and args.stage != "paired_all":
+        parser.error("--output-root applies to paired_all")
     sexes = ("female", "male") if args.sex == "both" else (args.sex,)
     directions = ("rna_to_atac", "atac_to_rna") if args.direction == "both" else (args.direction,)
     if args.stage == "all":
@@ -70,6 +77,8 @@ def main() -> None:
     elif args.stage == "downstream":
         stages = DOWNSTREAM_STAGES
     elif args.stage == "paired_all":
+        config["weights_root"] = str(args.weights_root or config["output_root"])
+        config["output_root"] = str(args.output_root or config["output_root"])
         stages = PAIRED_STAGES
     else:
         stages = (args.stage,)
@@ -98,7 +107,6 @@ def main() -> None:
                 sex,
                 "--direction",
                 "both",
-                "--worker",
             ]
             process = subprocess.Popen(
                 command,

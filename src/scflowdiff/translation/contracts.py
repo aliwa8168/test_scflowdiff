@@ -19,6 +19,8 @@ def validate_translation_config(config: dict[str, Any]) -> dict[str, Any]:
         for key in ("max_steps", "batch_size", "validation_every"):
             if int(settings.get(key, 0)) <= 0:
                 raise ValueError(f"{stage}.{key} must be positive")
+    if int(config.get("evaluation", {}).get("batch_size", config["stage2"]["batch_size"])) < 1:
+        raise ValueError("evaluation.batch_size must be positive")
     probabilities = config["stage2"].get("task_probabilities", {})
     if (
         set(probabilities) != {"rna_to_atac", "atac_to_rna", "joint"}

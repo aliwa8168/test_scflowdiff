@@ -15,10 +15,16 @@ def main() -> None:
         choices=("preflight", "stage1", "stage2", "evaluate", "both", "all"),
         default="all",
     )
+    parser.add_argument("--weights-root", type=Path, help="Directory containing evaluation weights")
     args = parser.parse_args()
+    if args.weights_root is not None and args.stage != "evaluate":
+        parser.error("--weights-root requires --stage evaluate")
     preflight_translation(args.config, repository_root=args.repository_root)
     if args.stage != "preflight":
-        run_translation(args.config, repository_root=args.repository_root, stage=args.stage)
+        run_translation(
+            args.config, repository_root=args.repository_root, stage=args.stage,
+            weights_root=args.weights_root,
+        )
 
 
 if __name__ == "__main__":

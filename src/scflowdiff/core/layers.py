@@ -196,6 +196,7 @@ class SelfAttention(nn.Module):
         self.c_proj = nn.Linear(self.n_embed, self.n_embed, bias=bias)
         self.resid_dropout = nn.Dropout(self.dropout)
         self.flex_attention = flex_attention
+        self.use_sdpa = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, S, D = x.shape
@@ -206,9 +207,10 @@ class SelfAttention(nn.Module):
         q, k = q.transpose(1, 2), k.transpose(1, 2)
         v = v.view(B, S, self.n_head, D // self.n_head).transpose(1, 2)  # (B, nH, S, hD)
 
-        y: torch.Tensor = self.flex_attention(
-            q, k, v, block_mask=None, score_mod=None, return_lse=False
-        )
+        if self.use_sdpa or x.device.type == "cpu":
+            y = F.scaled_dot_product_attention(q, k, v)
+        else:
+            y = self.flex_attention(q, k, v, block_mask=None, score_mod=None, return_lse=False)
         y = y.transpose(1, 2).contiguous().view(B, S, D)
 
         y = self.resid_dropout(self.c_proj(y))

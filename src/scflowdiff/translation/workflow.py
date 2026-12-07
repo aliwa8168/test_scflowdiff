@@ -31,11 +31,6 @@ from scflowdiff.translation.evaluation import (
 )
 
 
-def _resolve(root: Path, value: str) -> Path:
-    path = Path(value)
-    return path if path.is_absolute() else root / path
-
-
 def _strings(values: np.ndarray) -> list[str]:
     return [value.decode() if isinstance(value, bytes) else str(value) for value in values]
 
@@ -73,15 +68,18 @@ def _selected_checkpoint(stage2: Path) -> Path:
     return stage2 / "best_ema.ckpt"
 
 
-def evaluate_translation(config: dict[str, Any], *, repository_root: str | Path) -> dict[str, str]:
+def evaluate_translation(
+    config: dict[str, Any], *, repository_root: str | Path, weights_root: Path | None = None
+) -> dict[str, str]:
     """Evaluate all test cells and all features using the locked CIMA-v1 metrics."""
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required for translation evaluation")
     root = Path(repository_root).resolve()
-    data = _resolve(root, str(config["dataset_path"])).resolve()
-    output = _resolve(root, str(config["output_root"])).resolve()
-    stage1_checkpoint = output / "stage1" / "best.ckpt"
-    stage2_dir = output / "stage2"
+    data = (root / config["dataset_path"]).resolve()
+    output = (root / config["output_root"]).resolve()
+    weights = output if weights_root is None else root / weights_root
+    stage1_checkpoint = weights / "stage1" / "best.ckpt"
+    stage2_dir = weights / "stage2"
     stage2_checkpoint = _selected_checkpoint(stage2_dir)
     stats_path = stage2_dir / "latent_stats.pt"
     for path in (stage1_checkpoint, stage2_checkpoint, stats_path):
@@ -91,11 +89,11 @@ def evaluate_translation(config: dict[str, Any], *, repository_root: str | Path)
     torch.manual_seed(int(config["seed"]))
     np.random.seed(int(config["seed"]))
     device = torch.device("cuda")
-    batch_size = int(config["stage2"]["batch_size"])
+    batch_size = int(config["evaluation"].get("batch_size", config["stage2"]["batch_size"]))
     split = config["split"]
     datamodule = MultimodalMuDataModule(
         h5mu_path=data,
-        rna_counts_path=_resolve(root, config["rna_counts_path"])
+        rna_counts_path=root / config["rna_counts_path"]
         if config.get("rna_counts_path")
         else None,
         batch_size=batch_size,

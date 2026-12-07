@@ -24,7 +24,7 @@ from scflowdiff.core.latent_cache import (
     validate_latent_cache,
 )
 from scflowdiff.core.layers import InputTransformerAE
-from scflowdiff.core.multimodal_ae import MultimodalAE, normalize_stage1_state_dict
+from scflowdiff.core.multimodal_ae import MultimodalAE
 from scflowdiff.core.nnets import Decoder, Encoder, MultimodalDiT
 from scflowdiff.core.stochastic_layers import (
     BernoulliTransformerLayer,
@@ -162,20 +162,8 @@ def load_frozen_ae(
             "Stage-2 requires a Stage-1 checkpoint trained with the modality-split "
             f"decoder contract, got {decoder_contract!r}"
         )
-    state_dict, legacy_keys_remapped = normalize_stage1_state_dict(checkpoint["state_dict"])
-    model.load_state_dict(state_dict, strict=True)
-    print(
-        json.dumps(
-            {
-                "loaded_ae_checkpoint": str(ckpt_path),
-                "rna_likelihood": "nb",
-                "strict_load": True,
-                "legacy_keys_remapped": legacy_keys_remapped,
-            },
-            indent=2,
-        ),
-        flush=True,
-    )
+    model.load_state_dict(checkpoint["state_dict"], strict=True)
+    print(f"Loaded AE from {ckpt_path}", flush=True)
     model.eval()
     model.requires_grad_(False)
     return model

@@ -10,7 +10,7 @@ import torch
 from pytorch_lightning import LightningDataModule
 from torch.utils.data import DataLoader, Dataset
 
-from scflowdiff.core.cima_inputs import canonical_cell_types, check_paired_rows, read_rna_counts
+from scflowdiff.core.cima_inputs import aligned_rna_counts, canonical_cell_types, check_paired_rows
 from scflowdiff.core.constants import ModelEnum
 
 
@@ -1006,11 +1006,23 @@ class MultimodalMuDataModule(LightningDataModule):
         else:
             import muon as mu
 
-            mdata = mu.read(self.h5mu_path)
+            # With an external UMI source, only ATAC X is needed in memory.
+            mdata = mu.read(self.h5mu_path, backed="r" if self.rna_counts_path else None)
             if "rna" not in mdata.mod or "atac" not in mdata.mod:
                 raise ValueError("Expected MuData modalities named 'rna' and 'atac'")
-            rna = mdata.mod["rna"].X
-            atac = mdata.mod["atac"].X
+            if self.rna_counts_path:
+                try:
+                    backed_atac = mdata.mod["atac"].X
+                    atac = (
+                        backed_atac.to_memory()
+                        if hasattr(backed_atac, "to_memory")
+                        else backed_atac[:]
+                    )
+                finally:
+                    mdata.file.close()
+            else:
+                rna = mdata.mod["rna"].X
+                atac = mdata.mod["atac"].X
             cell_type_encoded = None
             if "cell_type" in mdata.mod["rna"].obs:
                 cell_type_values = np.asarray(mdata.mod["rna"].obs["cell_type"].astype(str).values)
@@ -1059,7 +1071,8 @@ class MultimodalMuDataModule(LightningDataModule):
             selected_rows = np.flatnonzero(keep).astype(np.int64)
             if not len(selected_rows):
                 raise ValueError("No cells remain after applying the frozen feature contract")
-            rna = MatrixView(rna, rows=selected_rows, columns=rna_columns)
+            if self.rna_counts_path is None:
+                rna = MatrixView(rna, rows=selected_rows, columns=rna_columns)
             atac = MatrixView(atac, rows=selected_rows, columns=atac_columns)
             donor_ids = np.asarray(donor_ids, dtype=str)[selected_rows]
             cell_type_values = np.asarray(cell_type_values, dtype=str)[selected_rows]
@@ -1080,7 +1093,12 @@ class MultimodalMuDataModule(LightningDataModule):
             if selected_rows is not None:
                 original_ids = original_ids[selected_rows]
             genes = expected_rna if feature_contract is not None else rna_feature_names
-            rna = read_rna_counts(self.rna_counts_path, original_ids, genes)
+            cache_dir = (
+                self.split_manifest_path.parent / "aligned_rna_counts_v1"
+                if self.split_manifest_path
+                else None
+            )
+            rna = aligned_rna_counts(self.rna_counts_path, original_ids, genes, cache_dir)
         dataset = MultimodalMuDataDataset(
             rna,
             atac,

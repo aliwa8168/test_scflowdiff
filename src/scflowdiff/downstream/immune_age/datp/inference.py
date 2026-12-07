@@ -9,7 +9,7 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from .context import transform_design
+from .context import observed_source_donors, transform_design
 from .directions import ATAC_TO_RNA, RNA_TO_ATAC, DirectionSpec, get_direction
 from .features import transform_features
 
@@ -25,7 +25,7 @@ def load_datp(path: str | Path) -> dict[str, Any]:
     return bundle
 
 
-def load_flow_latent(path: str | Path, *, direction: str):
+def load_flow_latent(path: str | Path, *, direction: str, min_cells: int = 20):
     """Flatten named endpoint token slots only after donor-state pooling."""
     with np.load(Path(path), allow_pickle=False) as payload:
         if payload["direction"].item() != direction:
@@ -33,15 +33,22 @@ def load_flow_latent(path: str | Path, *, direction: str):
         latent = np.asarray(payload["target_latent"], dtype=np.float64)
         donors = payload["sample_id"].astype(str)
         states = payload["ct_id"]
+        if "n_available" not in payload:
+            raise ValueError(f"Missing pre-sampling cell counts in {path}; regenerate Flow latents")
+        counts = payload["n_available"]
     lookup = {(d, int(k)): i for i, (d, k) in enumerate(zip(donors, states, strict=True))}
     if (
         latent.ndim != 3
         or len(lookup) != len(donors)
+        or counts.shape != donors.shape
         or len(donors) != len(latent)
         or not np.isfinite(latent).all()
     ):
         raise ValueError("Invalid donor-state endpoint latents")
-    return latent.reshape(len(donors), latent.shape[1] * latent.shape[2]), lookup
+    keep = counts >= min_cells
+    keys = zip(donors[keep], states[keep], strict=True)
+    lookup = {(donor, int(state)): i for i, (donor, state) in enumerate(keys)}
+    return latent[keep].reshape(len(lookup), latent.shape[1] * latent.shape[2]), lookup
 
 
 def predict_targeted_modality(
@@ -61,23 +68,19 @@ def predict_targeted_modality(
         )
     source_features = source_features.copy()
     source_features.index = source_features.index.astype(str)
-    donors = source_features.index.tolist()
     output = pd.DataFrame(index=source_features.index, columns=bundle["target_order"], dtype=float)
-    donor_position = {donor: i for i, donor in enumerate(donors)}
     for state in bundle["states"]:
         cell_type_id = int(state["ct_id"])
-        available = [donor for donor in donors if (donor, cell_type_id) in latent_lookup]
-        if stored.name == ATAC_TO_RNA.name:
-            output.loc[:, state["columns"]] = np.broadcast_to(
-                state["observed_target_median"], (len(donors), len(state["columns"]))
-            )
+        observed = observed_source_donors(
+            source_features, stored.source_modality, state["cell_type"]
+        )
+        available = [donor for donor in observed if (donor, cell_type_id) in latent_lookup]
         if not available:
             continue
-        context = transform_design(source_features, state["design_state"])
+        context = transform_design(source_features.loc[available], state["design_state"])
         flow_rows = np.asarray([latent_lookup[(donor, cell_type_id)] for donor in available])
-        context_rows = np.asarray([donor_position[donor] for donor in available])
         features = transform_features(
-            flow_latent[flow_rows], context[context_rows], state["feature_state"]
+            flow_latent[flow_rows], context, state["feature_state"]
         )
         pred_z = np.asarray(state["model"].predict(features), dtype=np.float64)
         pred = state["target_scaler"]["mean"] + pred_z * state["target_scaler"]["sd"]

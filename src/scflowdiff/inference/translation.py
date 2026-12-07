@@ -99,6 +99,23 @@ def translate_latent(
     generator: torch.Generator | None = None,
 ) -> torch.Tensor:
     """Translate a normalized source latent using explicit Euler integration."""
+    return integrate_latent(
+        model, source, direction, steps=steps, condition=condition,
+        initial_target=initial_target, generator=generator,
+    )
+
+
+def integrate_latent(
+    model: MultimodalDiT,
+    source: torch.Tensor,
+    direction: Literal["rna_to_atac", "atac_to_rna"],
+    *,
+    steps: int = 50,
+    condition: dict[str, torch.Tensor] | None = None,
+    initial_target: torch.Tensor | None = None,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Euler update shared by inference and differentiable donor supervision."""
     if steps < 1:
         raise ValueError("steps must be positive")
     target = (

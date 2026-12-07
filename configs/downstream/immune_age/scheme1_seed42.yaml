@@ -1,0 +1,27 @@
+paired: data/cima/cima_paired_max2000_per_donor_seed42.h5mu
+raw_rna: ../../data/CIMA-multimoics/CIMA_RNA_6484974cells_36326genes_compressed.h5ad
+contracts: data/cima/downstream/immune_age/seed42
+pack: outputs/scheme1/seed42/development.h5
+output: outputs/scheme1/seed42
+block_rows: 2048
+settings:
+  seed: 42
+  batch_size: 32
+  cache_batch_size: 64
+  ae_steps: 30000
+  ae_validate_every: 5000
+  m1a_steps: 20000
+  m1b_steps: 10000
+  ae_lr: 0.0002
+  flow_lr: 0.0002
+  grad_clip: 1.0
+  pb_every: 8
+  pb_cells: 8
+  pb_steps: 4
+  pb_weight: 0.25
+  min_cells: 20
+  eval_cells: 256
+  eval_steps: 50
+  log_every: 100
+  bf16: true
+  sdpa: true

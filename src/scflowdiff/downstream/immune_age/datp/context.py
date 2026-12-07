@@ -10,6 +10,13 @@ from sklearn.decomposition import PCA
 from sklearn.linear_model import Ridge
 
 
+def observed_source_donors(source: pd.DataFrame, modality: str, cell_type: str) -> pd.Index:
+    flag = f"Missing__ATAC__{cell_type}" if modality == "atac" else f"Missing__{cell_type}"
+    if flag in source:
+        return source.index[source[flag].eq(0).fillna(False)]
+    return source.index
+
+
 def fit_scaler(values: np.ndarray, variance_floor: float) -> dict[str, np.ndarray]:
     values = np.asarray(values, dtype=np.float64)
     mean = values.mean(axis=0)

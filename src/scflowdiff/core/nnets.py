@@ -223,6 +223,8 @@ class MultimodalDiT(nn.Module):
         condition_strategy: Literal["mutually_exclusive", "joint"] = "mutually_exclusive",
         feature_dim: int = 64,
         backbone: Literal["flat", "uvit"] = "flat",
+        donor_feature_dim: int = 0,
+        donor_dropout_prob: float = 0.15,
     ):
         super().__init__()
         if backbone not in {"flat", "uvit"}:
@@ -305,6 +307,14 @@ class MultimodalDiT(nn.Module):
         self.final_layer_atac = FinalLayerDit(n_embed, n_embed_input, bias, layernorm_eps)
 
         self.initialize_weights()
+        self.donor_dropout_prob = donor_dropout_prob
+        self.donor_projection = None
+        if donor_feature_dim:
+            self.donor_projection = nn.Sequential(
+                nn.Linear(donor_feature_dim, n_embed), nn.SiLU(), nn.Linear(n_embed, n_embed)
+            )
+            nn.init.zeros_(self.donor_projection[-1].weight)
+            nn.init.zeros_(self.donor_projection[-1].bias)
 
     def _iter_block_dicts(self):
         if self.backbone == "flat":
@@ -495,6 +505,12 @@ class MultimodalDiT(nn.Module):
             condition_embedding = self._empty_condition_embedding(x_rna.shape[0], x_rna.device)
         if condition_embedding is not None:
             t_embedding = t_embedding + condition_embedding
+        if self.donor_projection is not None and condition and "donor" in condition:
+            donor = self.donor_projection(condition["donor"]).unsqueeze(1)
+            if force_drop_ids and self.donor_dropout_prob:
+                keep = torch.rand((len(donor), 1, 1), device=donor.device)
+                donor = donor * (keep >= self.donor_dropout_prob)
+            t_embedding = t_embedding + donor
         if self.backbone == "uvit":
             t_embedding = t_embedding + self._get_direction_embedding(
                 mode, x_rna.shape[0], x_rna.device

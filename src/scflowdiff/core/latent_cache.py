@@ -149,69 +149,47 @@ def build_latent_cache(
         if n_cells == 0:
             raise RuntimeError(f"Cannot cache empty split {split_name!r}")
         loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=0)
-        iterator = iter(loader)
-        first_batch = next(iterator)
-        first_gpu = {
-            key: value.to(device) if isinstance(value, torch.Tensor) else value
-            for key, value in first_batch.items()
-        }
-        first_rna, first_atac = encode_fn(first_gpu)
-        if first_rna.shape != first_atac.shape:
-            raise ValueError(
-                f"RNA/ATAC latent shapes differ in {split_name}: "
-                f"{first_rna.shape} != {first_atac.shape}"
-            )
-        latent_shape = tuple(int(x) for x in first_rna.shape[1:])
         split_dir = temp_dir / split_name
         split_dir.mkdir()
-        z_rna_mm = np.lib.format.open_memmap(
-            split_dir / "z_rna.npy", mode="w+", dtype=np.float32, shape=(n_cells, *latent_shape)
-        )
-        z_atac_mm = np.lib.format.open_memmap(
-            split_dir / "z_atac.npy", mode="w+", dtype=np.float32, shape=(n_cells, *latent_shape)
-        )
-        cell_type_mm = np.lib.format.open_memmap(
-            split_dir / "cell_type.npy", mode="w+", dtype=np.int64, shape=(n_cells,)
-        )
-        cell_index_mm = np.lib.format.open_memmap(
-            split_dir / "cell_index.npy", mode="w+", dtype=np.int64, shape=(n_cells,)
-        )
         original_indices = np.asarray(dataset.indices, dtype=np.int64)
-
         offset = 0
-
-        def write_batch(
-            batch: dict[str, torch.Tensor], z_rna: torch.Tensor, z_atac: torch.Tensor
-        ) -> None:
-            nonlocal offset
-            size = int(z_rna.shape[0])
-            stop = offset + size
-            z_rna_mm[offset:stop] = z_rna.detach().float().cpu().numpy()
-            z_atac_mm[offset:stop] = z_atac.detach().float().cpu().numpy()
-            cell_type_mm[offset:stop] = batch[ModelEnum.CELL_TYPE.value].detach().cpu().numpy()
-            cell_index_mm[offset:stop] = original_indices[offset:stop]
-            offset = stop
-
-        write_batch(first_gpu, first_rna, first_atac)
-        print(
-            json.dumps(
-                {
-                    "event": "latent_cache_progress",
-                    "split": split_name,
-                    "cells": offset,
-                    "total": n_cells,
-                }
-            ),
-            flush=True,
-        )
-        for batch_number, batch in enumerate(iterator, start=2):
+        for batch_number, batch in enumerate(loader, start=1):
             batch_gpu = {
                 key: value.to(device) if isinstance(value, torch.Tensor) else value
                 for key, value in batch.items()
             }
             z_rna, z_atac = encode_fn(batch_gpu)
-            write_batch(batch_gpu, z_rna, z_atac)
-            if batch_number % 100 == 0 or offset == n_cells:
+            if z_rna.shape != z_atac.shape:
+                raise ValueError(
+                    f"RNA/ATAC latent shapes differ in {split_name}: {z_rna.shape} != {z_atac.shape}"
+                )
+            if batch_number == 1:
+                latent_shape = tuple(z_rna.shape[1:])
+                z_rna_mm = np.lib.format.open_memmap(
+                    split_dir / "z_rna.npy",
+                    mode="w+",
+                    dtype=np.float32,
+                    shape=(n_cells, *latent_shape),
+                )
+                z_atac_mm = np.lib.format.open_memmap(
+                    split_dir / "z_atac.npy",
+                    mode="w+",
+                    dtype=np.float32,
+                    shape=(n_cells, *latent_shape),
+                )
+                cell_type_mm = np.lib.format.open_memmap(
+                    split_dir / "cell_type.npy", mode="w+", dtype=np.int64, shape=(n_cells,)
+                )
+                cell_index_mm = np.lib.format.open_memmap(
+                    split_dir / "cell_index.npy", mode="w+", dtype=np.int64, shape=(n_cells,)
+                )
+            stop = offset + len(z_rna)
+            z_rna_mm[offset:stop] = z_rna.detach().float().cpu().numpy()
+            z_atac_mm[offset:stop] = z_atac.detach().float().cpu().numpy()
+            cell_type_mm[offset:stop] = batch[ModelEnum.CELL_TYPE.value].detach().cpu().numpy()
+            cell_index_mm[offset:stop] = original_indices[offset:stop]
+            offset = stop
+            if batch_number == 1 or batch_number % 100 == 0 or offset == n_cells:
                 print(
                     json.dumps(
                         {

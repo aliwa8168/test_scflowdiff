@@ -13,31 +13,8 @@ from .distributions import log_nb_positive
 from .ae import MultimodalTransformerAE
 
 
-def normalize_stage1_state_dict(
-    state_dict: dict[str, torch.Tensor],
-) -> tuple[dict[str, torch.Tensor], bool]:
-    """Map historical ``vae_model.*`` keys to the deterministic AE namespace."""
-    legacy_prefix = "vae_model."
-    current_prefix = "ae_model."
-    has_legacy = any(key.startswith(legacy_prefix) for key in state_dict)
-    has_current = any(key.startswith(current_prefix) for key in state_dict)
-    if has_legacy and has_current:
-        raise ValueError("Stage-1 checkpoint mixes legacy and current model namespaces")
-    if not has_legacy:
-        return state_dict, False
-    remapped = {
-        current_prefix + key[len(legacy_prefix) :] if key.startswith(legacy_prefix) else key: value
-        for key, value in state_dict.items()
-    }
-    return remapped, True
-
-
 class MultimodalAE(nn.Module):
-    """Stage-1 wrapper retained by both training and frozen inference.
-
-    The loss contains RNA and ATAC reconstruction terms only. There is no
-    variational posterior, stochastic reparameterization or KL penalty.
-    """
+    """Train the multimodal AE with RNA and ATAC reconstruction losses."""
 
     def __init__(
         self,

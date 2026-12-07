@@ -11,7 +11,7 @@ from sklearn.cross_decomposition import PLSRegression
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.model_selection import KFold
 
-from .context import fit_design_state, transform_design
+from .context import fit_design_state, observed_source_donors, transform_design
 from .directions import RNA_TO_ATAC, DirectionSpec, get_direction
 from .features import fit_feature_state, transform_features
 
@@ -146,7 +146,7 @@ def fit_datp_bundle(
         cell_type_id = cell_types.index(cell_type)
         columns = table["feature"].astype(str).tolist()
         available = _available(
-            donors,
+            observed_source_donors(source, spec.source_modality, cell_type).tolist(),
             cell_type,
             cell_type_id,
             columns,
@@ -170,24 +170,8 @@ def fit_datp_bundle(
             valid_design = transform_design(source.loc[fold_valid], design_state)
             train_design_lookup = dict(zip(fold_train, train_design))
             valid_design_lookup = dict(zip(fold_valid, valid_design))
-            train_kept = _available(
-                fold_train,
-                cell_type,
-                cell_type_id,
-                columns,
-                target,
-                latent_lookup,
-                spec.target_modality,
-            )
-            valid_kept = _available(
-                fold_valid,
-                cell_type,
-                cell_type_id,
-                columns,
-                target,
-                latent_lookup,
-                spec.target_modality,
-            )
+            train_kept = [donor for donor in fold_train if donor in position]
+            valid_kept = [donor for donor in fold_valid if donor in position]
             if not valid_kept:
                 continue
             if len(train_kept) < 3:
@@ -259,15 +243,7 @@ def fit_datp_bundle(
 
         design_state, _ = fit_context(source, cell_type, seed + ct_index * 100)
         design = transform_design(source, design_state)
-        kept = _available(
-            donors,
-            cell_type,
-            cell_type_id,
-            columns,
-            target,
-            latent_lookup,
-            spec.target_modality,
-        )
+        kept = available
         design_lookup = dict(zip(donors, design))
         feature_state = fit_feature_state(
             flow_latent[_rows(kept, cell_type_id, latent_lookup)],
@@ -302,7 +278,6 @@ def fit_datp_bundle(
                 "design_state": design_state,
                 "feature_state": feature_state,
                 "target_scaler": scaler,
-                "observed_target_median": np.median(target_values, axis=0),
                 "model": model,
                 "requested_components": selected["requested_components"],
                 "effective_components": used,

@@ -82,12 +82,7 @@ flow_latent:
   euler_steps: 50
   min_cells_per_donor_cell_type: 20
   max_cells_per_donor_cell_type: 32
-  batch_size: 128
-evaluation:
-  primary_metric: MAE
-  secondary_metrics: [median_AE, RMSE, Pearson_R, R2, prediction_SD]
-  age_access_gate: after_target_prediction_locked
-  compare_source_only_clock: true
+  batch_size: 32
 datp:
   folds: 5
   flow_pca_components: 32
@@ -95,7 +90,3 @@ datp:
   local_pca_components: 8
   ridge_alpha: 10.0
   pls_components: [1, 2, 4, 8, 12]
-clocks:
-  mode: frozen_predict_only
-  fit_calls_allowed: 0
-  feature_selection_calls_allowed: 0

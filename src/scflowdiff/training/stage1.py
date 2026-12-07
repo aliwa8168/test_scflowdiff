@@ -12,7 +12,7 @@ from scipy.stats import pearsonr, spearmanr
 from scflowdiff.core.constants import ModelEnum
 from scflowdiff.core.datamodule import MultimodalMuDataModule
 from scflowdiff.core.layers import InputTransformerAE
-from scflowdiff.core.multimodal_ae import MultimodalAE, normalize_stage1_state_dict
+from scflowdiff.core.multimodal_ae import MultimodalAE
 from scflowdiff.core.nnets import Decoder, Encoder
 from scflowdiff.core.streaming_reconstruction_metrics import (
     StreamingAtacReconstructionMetrics,
@@ -399,8 +399,7 @@ def main() -> None:
             raise RuntimeError(
                 "Refusing to resume a Stage-1 checkpoint from the pre-split decoder contract"
             )
-        state_dict, legacy_keys_remapped = normalize_stage1_state_dict(checkpoint["state_dict"])
-        model.load_state_dict(state_dict, strict=True)
+        model.load_state_dict(checkpoint["state_dict"], strict=True)
         if "optimizer_state_dict" in checkpoint:
             optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         step = int(checkpoint.get("step", 0))
@@ -408,8 +407,7 @@ def main() -> None:
         history = list(checkpoint.get("history", []))
         best_val_loss = float(checkpoint.get("best_val_loss", float("inf")))
         print(
-            f"Resumed multimodal AE checkpoint from step={step}, epoch={epoch}; "
-            f"legacy_keys_remapped={legacy_keys_remapped}",
+            f"Resumed multimodal AE at step={step}, epoch={epoch}",
             flush=True,
         )
     train_loader = datamodule.train_dataloader()
