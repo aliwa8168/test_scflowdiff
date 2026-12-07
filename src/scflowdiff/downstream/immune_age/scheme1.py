@@ -179,18 +179,20 @@ def _similar_donor_pairs(frame, data, contexts, full_steps):
 
 
 def _clock_feature_tables(frame, donors, steps, destination):
-    final = frame.loc[
-        frame["condition"].eq("correct") & frame["steps"].eq(steps) & frame["decode"].eq("joint")
-    ]
-    if final.empty:
-        return
-    for (direction, sex), group in final.groupby(["direction", "sex"]):
+    keep = frame["condition"].eq("correct") & frame["steps"].eq(steps)
+    final = frame.loc[keep | frame["condition"].eq("source_missing")]
+    for (direction, sex, decoder), group in final.groupby(["direction", "sex", "decode"]):
         index = [d["id"] for d in donors if d["sex"] == sex and d["split"] == "validation"]
         table = group.pivot(index="donor", columns="feature", values="prediction").reindex(index)
         table.index.name = "sample_id"
         folder = destination / "features" / direction / sex
         folder.mkdir(parents=True, exist_ok=True)
-        table.to_parquet(folder / "predicted_target.parquet")
+        filename = (
+            "predicted_target.parquet"
+            if decoder == "joint"
+            else "predicted_target_source_mask.parquet"
+        )
+        table.to_parquet(folder / filename)
 
 
 @torch.no_grad()
@@ -200,11 +202,18 @@ def validate(pack, output, settings, device, checkpoint, *, swap=True):
     destination.mkdir(parents=True, exist_ok=True)
     records, swap_records, swap_coverage = [], [], []
     durations = {}
-    with PackedCima(pack) as data, _amp(device, settings):
-        run = TranslationRun(data, output, settings, device)
+    build_cache = not (output / "latent_cache" / "manifest.json").exists()
+    with (
+        PackedCima(pack, preload=settings.preload_counts and build_cache) as data,
+        _amp(device, settings),
+    ):
         oracle = checkpoint == "oracle"
+        state = (
+            None if oracle else _checkpoint(output / "stage2" / f"{checkpoint}.ckpt", data, device)
+        )
+        legacy = state is not None and "donor_projection.0.weight" in state["weights"]
+        run = TranslationRun(data, output, settings, device, legacy=legacy)
         if not oracle:
-            state = _checkpoint(output / "stage2" / f"{checkpoint}.ckpt", data, device)
             if state["ae_sha256"] != run.ae_hash:
                 raise ValueError("Flow checkpoint was fit with a different AE")
             run.flow.load_state_dict(state["weights"])
@@ -258,7 +267,11 @@ def validate(pack, output, settings, device, checkpoint, *, swap=True):
                             )
 
                     if n_cells < settings.min_cells:
-                        store("source_missing", 0, {"joint": np.full(len(features), np.nan)})
+                        store(
+                            "source_missing",
+                            0,
+                            {key: np.full(len(features), np.nan) for key in DECODERS},
+                        )
                         continue
                     seed = _rng(settings.seed, index, donor, ct)
                     rows = seed.choice(rows, min(n_cells, settings.eval_cells), replace=False)
@@ -316,13 +329,8 @@ def validate(pack, output, settings, device, checkpoint, *, swap=True):
                             )
                             scale = scores["scale"][features][observed]
                             for other in replacements:
-                                candidates = data.groups[(other, ct)]
-                                witness = _rng(settings.seed, index, donor, ct, other).choice(
-                                    candidates
-                                )
-                                replacement = np.full(len(rows), witness, dtype=np.int64)
                                 raw, endpoint = run.generate(
-                                    source, rows, full, initial=initial, replacement=replacement
+                                    source, rows, full, initial=initial, replacement=other
                                 )
                                 other_reads = _predictions(
                                     run, source, donor, ct, features, raw, endpoint
@@ -365,7 +373,8 @@ def validate(pack, output, settings, device, checkpoint, *, swap=True):
         )
         by_donor = _swap_summary(swaps)
         frame.to_parquet(destination / "predictions.parquet", index=False)
-        _clock_feature_tables(frame, data.donors, settings.eval_steps, destination)
+        if not oracle:
+            _clock_feature_tables(frame, data.donors, settings.eval_steps, destination)
         metrics.to_csv(destination / "metrics.tsv", sep="\t", index=False)
         coverage.to_csv(destination / "coverage.tsv", sep="\t", index=False)
         swaps.to_parquet(destination / "swap_pairs.parquet", index=False)
@@ -377,6 +386,7 @@ def validate(pack, output, settings, device, checkpoint, *, swap=True):
         payload = {
             "pack_id": data.meta["id"],
             "checkpoint": checkpoint,
+            "weight_kind": "oracle" if oracle else state.get("weight_kind", "raw"),
             "ae_sha256": run.ae_hash,
             "formal_euler_steps": settings.eval_steps,
             "euler_and_readout_seconds": durations,

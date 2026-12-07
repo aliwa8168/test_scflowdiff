@@ -10,6 +10,7 @@ import uuid
 import h5py
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 from scipy import sparse
 
 from scflowdiff.core.cima_inputs import _count_rows, canonical_cell_types, check_paired_rows
@@ -18,7 +19,7 @@ from scflowdiff.core.cima_inputs import _count_rows, canonical_cell_types, check
 MODALITIES = ("rna", "atac")
 SEXES = ("female", "male")
 SPLITS = ("train", "validation")
-PACK_VERSION = 1
+PACK_VERSION = 2
 
 
 def _var_names(group):
@@ -89,6 +90,8 @@ def _contracts(root):
     ).set_index("feature")
     for spec in result["rna"]:
         spec["female_effect"] = float(transform.loc[spec["feature"], "female_effect"])
+        if not np.isfinite(spec["female_effect"]):
+            raise ValueError(f"Invalid female_effect for {spec['feature']}")
     return donors, axes, result
 
 
@@ -294,6 +297,58 @@ def _rna_fixed_depth(group, donor, state, group_ids, donors, n_states, target_to
     return averages / sizes[:, None].clip(min=1), reference
 
 
+def _training_targets(donors, states, specs, sizes, summaries, min_cells=20):
+    """Molecular union on observed training groups; validation rows stay missing."""
+    table = np.full((len(donors), len(specs)), np.nan)
+    train = np.asarray([d["split"] == "train" for d in donors])
+    female = np.asarray([d["sex"] == "female" for d in donors])
+    for j, spec in enumerate(specs):
+        state = states.index(spec["state"])
+        groups = np.arange(len(donors)) * len(states) + state
+        use = train & (sizes[groups] >= min_cells)
+        column = summaries["token_column"][spec["token"]]
+        table[use, j] = summaries["exact"][groups[use], column] - (
+            female[use] * spec.get("female_effect", 0.0)
+        )
+    return table
+
+
+def _audit_union_overlap(root, donors, modality, specs, truth):
+    """Cross-check opposite-panel training targets wherever a candidate column exists."""
+    reports = {}
+    for sex in SEXES:
+        path = root / sex / "candidates" / f"{modality}_candidates_development.parquet"
+        names = set(pq.read_schema(path).names)
+        indices = [
+            j
+            for j, spec in enumerate(specs)
+            if sex not in spec["sexes"] and spec["feature"] in names
+        ]
+        donor_ids = [i for i, d in enumerate(donors) if d["sex"] == sex and d["split"] == "train"]
+        columns = [specs[j]["feature"] for j in indices]
+        prefix = "Missing__" if modality == "rna" else "Missing__ATAC__"
+        masks = [prefix + specs[j]["state"] for j in indices]
+        n, maximum = 0, 0.0
+        if columns:
+            frame = pd.read_parquet(path, columns=columns + sorted(set(masks)))
+            frame.index = frame.index.astype(str)
+            frame = frame.loc[[donors[i]["id"] for i in donor_ids]]
+            recorded = frame[columns].to_numpy(dtype=float)
+            recomputed = truth[np.ix_(donor_ids, indices)]
+            observed = (
+                np.isfinite(recorded) & np.isfinite(recomputed) & frame[masks].eq(0).to_numpy()
+            )
+            n = int(observed.sum())
+            if n:
+                maximum = float(np.abs(recorded[observed] - recomputed[observed]).max())
+        reports[sex] = {
+            "candidate_columns": len(columns),
+            "compared_values": n,
+            "max_absolute_error": maximum if n else None,
+        }
+    return reports
+
+
 def _audit_targets(root, donors, states, modality, specs, groups, summaries):
     state_index = {state: i for i, state in enumerate(states)}
     truth = np.full((len(donors), len(specs)), np.nan, dtype=np.float64)
@@ -398,6 +453,7 @@ def prepare_cima(paired, raw_rna, contracts, destination, *, block_rows=2048):
                 ),
             }
             audit = []
+            union_audit = {}
             metadata = {
                 "version": PACK_VERSION,
                 "id": uuid.uuid4().hex,
@@ -440,13 +496,19 @@ def prepare_cima(paired, raw_rna, contracts, destination, *, block_rows=2048):
                         name: summary[name]
                         for name in ("nonzero_count", "even_nonzero_count", "ones", "twos")
                     }
+                sizes = np.bincount(group_ids, minlength=n_groups)
+                train_truth = _training_targets(donors, states, specs[modality], sizes, summary)
+                union_audit[modality] = _audit_union_overlap(
+                    contracts, donors, modality, specs[modality], train_truth
+                )
+                out.create_dataset(f"train_target_{modality}", data=train_truth)
                 truth, table = _audit_targets(
                     contracts,
                     donors,
                     states,
                     modality,
                     specs[modality],
-                    np.bincount(group_ids, minlength=n_groups),
+                    sizes,
                     summary,
                 )
                 table["error"] = (table["recomputed"] - table["recorded"]).abs()
@@ -456,6 +518,7 @@ def prepare_cima(paired, raw_rna, contracts, destination, *, block_rows=2048):
             maximum = comparison.groupby("modality")["error"].max().to_dict()
             metadata["audit"] = {
                 "max_absolute_error": maximum,
+                "opposite_panel_training_checks": union_audit,
                 "observed_groups_below_minimum": int(
                     (comparison["observed"] & comparison["n_cells"].lt(20)).sum()
                 ),
@@ -463,6 +526,12 @@ def prepare_cima(paired, raw_rna, contracts, destination, *, block_rows=2048):
             metadata["audit"]["pass"] = bool(
                 len(maximum) == 2
                 and all(np.isfinite(x) and x <= 1e-5 for x in maximum.values())
+                and all(
+                    stats["max_absolute_error"] <= 1e-5
+                    for by_sex in union_audit.values()
+                    for stats in by_sex.values()
+                    if stats["compared_values"]
+                )
                 and not metadata["audit"]["observed_groups_below_minimum"]
             )
             out.attrs["manifest"] = json.dumps(metadata)
@@ -479,11 +548,11 @@ def prepare_cima(paired, raw_rna, contracts, destination, *, block_rows=2048):
 class PackedCima(AbstractContextManager):
     """Row-batched read-only interface to the portable development pack."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, preload=False):
         self.handle = h5py.File(path, "r", rdcc_nbytes=64 << 20)
         try:
             self.meta = json.loads(self.handle.attrs["manifest"])
-            if self.meta["version"] != PACK_VERSION or not self.meta["audit"]["pass"]:
+            if self.meta["version"] not in (1, PACK_VERSION) or not self.meta["audit"]["pass"]:
                 raise ValueError("Development pack version or phase 0 audit failed")
             self.donor = self.handle["donor_index"][:]
             self.state = self.handle["state_index"][:]
@@ -499,6 +568,14 @@ class PackedCima(AbstractContextManager):
             self.specs = self.meta["targets"]
             self._storage = {m: self.handle[m]["storage_index"][:] for m in MODALITIES}
             self._pointers = {m: self.handle[m]["indptr"][:] for m in MODALITIES}
+            self._counts = {}
+            if preload:
+                for modality in MODALITIES:
+                    group = self.handle[modality]
+                    self._counts[modality] = sparse.csr_matrix(
+                        (group["data"][:], group["indices"][:], self._pointers[modality]),
+                        shape=tuple(group.attrs["shape"]),
+                    )
             self.groups = {}
             group_keys = self.donor * len(self.states) + self.state
             order = np.argsort(group_keys, kind="stable")
@@ -511,8 +588,12 @@ class PackedCima(AbstractContextManager):
 
     def __exit__(self, *exc):
         self.handle.close()
+        self._counts.clear()
 
     def read(self, modality, rows):
+        if modality in self._counts:
+            selected = self._counts[modality][self._storage[modality][rows]]
+            return selected.astype(np.float32).toarray()
         return _read_rows(
             self.handle[modality], rows, self._storage[modality], self._pointers[modality]
         )
@@ -527,6 +608,34 @@ class PackedCima(AbstractContextManager):
             ],
             dtype=np.int64,
         )
+
+    def training_targets(self, modality):
+        if self.meta["version"] >= 2:
+            return self.handle[f"train_target_{modality}"][:]
+        # V1 packs retain the original counts and full depths needed to reconstruct
+        # the union without opening a sealed cohort or requiring the raw H5MU.
+        specs = self.specs[modality]
+        result = np.full((len(self.donors), len(specs)), np.nan)
+        for (donor, state), rows in self.groups.items():
+            if not self.training[donor] or len(rows) < 20:
+                continue
+            features = [j for j, spec in enumerate(specs) if spec["state"] == self.states[state]]
+            if not features:
+                continue
+            tokens = self.tokens(modality, features) - 1
+            if modality in self._counts:
+                counts = self._counts[modality][self._storage[modality][rows]][:, tokens].toarray()
+            else:
+                counts = self.read(modality, rows)[:, tokens]
+            depths = self.depth[modality][rows]
+            if modality == "atac":
+                values = np.log1p(1e6 * counts.sum(axis=0, dtype=np.float64) / depths.sum())
+            else:
+                values = np.log1p(counts / depths[:, None] * 1e4).mean(axis=0)
+                if self.sex[donor] == 0:
+                    values -= [specs[j]["female_effect"] for j in features]
+            result[donor, features] = values
+        return result
 
     def tokens(self, modality, features):
         return np.asarray([self.specs[modality][i]["token"] for i in features], dtype=np.int64)

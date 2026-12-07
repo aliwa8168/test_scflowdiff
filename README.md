@@ -77,6 +77,19 @@ produces feature predictions, standardized errors, and donor-swap summaries
 under `outputs/scheme1/seed42/validation/`. The optional `clock` command takes
 locked source and target feature tables and an existing Fusion clock directory.
 
+The pilot AE uses batches of 32. Set `settings.preload_counts: false` to stream
+CSR counts from disk on hosts with limited RAM. The Flow uses a separate batch
+size of 128 and one donor projection per translation direction. During M1b, each
+fourth update uses two donor–state groups per direction. Each direction visits
+its eligible groups once in shuffled order before starting another pass.
+The Stage 2 log and checkpoints record group coverage. Both Flow checkpoints
+store EMA weights for validation.
+
+M1b supervises the union of molecular targets in each observed training state.
+Validation and clock inputs use the sex-specific panels. The validation feature
+directory contains both `predicted_target.parquet` (joint decoding) and
+`predicted_target_source_mask.parquet` (source masked during decoding).
+
 ## Outputs
 
 | Experiment | Evaluation directory |

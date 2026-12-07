@@ -1,5 +1,6 @@
 """A single donor-held-out training pass for quantitative scFlowDiff."""
 
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 import hashlib
@@ -12,7 +13,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from scflowdiff.core.nnets import MultimodalDiT
+from scflowdiff.core.nnets import MultimodalDiT, update_ema_model
 from scflowdiff.core.quantitative import QuantitativeAE, aggregate_rates, use_sdpa
 from scflowdiff.core.scheme1_data import MODALITIES, PackedCima
 from scflowdiff.inference.translation import integrate_latent
@@ -22,6 +23,8 @@ from scflowdiff.inference.translation import integrate_latent
 class Settings:
     seed: int = 42
     batch_size: int = 32
+    flow_batch_size: int = 128
+    preload_counts: bool = True
     cache_batch_size: int = 64
     ae_steps: int = 30000
     ae_validate_every: int = 5000
@@ -30,7 +33,9 @@ class Settings:
     ae_lr: float = 2e-4
     flow_lr: float = 2e-4
     grad_clip: float = 1.0
-    pb_every: int = 8
+    ema_decay: float = 0.999
+    pb_every: int = 4
+    pb_groups_per_direction: int = 2
     pb_cells: int = 8
     pb_steps: int = 4
     pb_weight: float = 0.25
@@ -44,6 +49,8 @@ class Settings:
     def __post_init__(self):
         positive = (
             self.batch_size,
+            self.flow_batch_size,
+            self.pb_groups_per_direction,
             self.cache_batch_size,
             self.ae_steps,
             self.ae_validate_every,
@@ -63,6 +70,8 @@ class Settings:
         )
         if any(not np.isfinite(x) or x <= 0 for x in positive):
             raise ValueError("Scheme 1 counts, budgets and hyperparameters must be positive")
+        if not 0 < self.ema_decay < 1:
+            raise ValueError("ema_decay must lie between zero and one")
         if self.m1b_steps < self.pb_every:
             raise ValueError("M1b must have at least one pseudobulk update")
 
@@ -146,7 +155,7 @@ def train_ae(pack, output, settings, device):
         raise FileExistsError(f"Stage 1 already complete: {output}")
     rng = np.random.default_rng(settings.seed)
     torch.manual_seed(settings.seed)
-    with PackedCima(pack) as data:
+    with PackedCima(pack, preload=settings.preload_counts) as data:
         model = _ae(data, settings, device)
         for m in MODALITIES:
             getattr(model, f"{m}_decoder_head").initialize_rates(data.handle[m]["train_rate"][:])
@@ -226,7 +235,7 @@ def train_ae(pack, output, settings, device):
 class DonorContext:
     """Frozen source-only, leave-one-cell-out context on one modality."""
 
-    def __init__(self, data, latent):
+    def __init__(self, data, latent, *, standardize=True):
         n_donors, n_states = len(data.donors), len(data.states)
         self.n_states = n_states
         self.latent = latent
@@ -248,6 +257,12 @@ class DonorContext:
         self.state_means = self.centered_sums / self.counts[:, :, None].clip(min=1)
         self.global_sums = self.state_means.sum(1)
         self.global_counts = observed.sum(1)
+        self.global_means = self.global_sums / self.global_counts[:, None].clip(min=1)
+        self.local_scale = self.global_scale = 1.0
+        if standardize:
+            # Fit scales on donor and donor-state means, the units actually presented to DiT.
+            self.local_scale = self.state_means[train_present].std(axis=0).clip(min=1e-3)
+            self.global_scale = self.global_means[data.training].std(axis=0).clip(min=1e-3)
         self.donor, self.state, self.sex = data.donor, data.state, data.sex
 
     @property
@@ -264,9 +279,28 @@ class DonorContext:
         overall = self.global_sums[donors] - self.state_means[donors, states] + local
         valid_states = self.global_counts[donors] - (~observed)
         overall /= valid_states[:, None].clip(min=1)
+        return self._features(overall, local, donors, observed)
+
+    def full_group(self, donor, states):
+        donors = np.full(len(states), donor, dtype=np.int64)
+        return self._features(
+            self.global_means[donors],
+            self.state_means[donors, states],
+            donors,
+            self.counts[donors, states] > 0,
+        )
+
+    def _features(self, overall, local, donors, observed):
         sex = np.eye(2)[self.sex[donors]]
         return np.concatenate(
-            (overall, local, self.clr[donors], sex, observed[:, None]), axis=1
+            (
+                overall / self.global_scale,
+                local / self.local_scale,
+                self.clr[donors],
+                sex,
+                observed[:, None],
+            ),
+            axis=1,
         ).astype(np.float32)
 
 
@@ -340,34 +374,34 @@ def latent_stats(data, latents, device):
     return result
 
 
+def _fit_target_scaler(truth):
+    mean = np.zeros(truth.shape[1])
+    scale = np.full(truth.shape[1], np.nan)
+    median = np.full(truth.shape[1], np.nan)
+    for column in range(truth.shape[1]):
+        measured = truth[np.isfinite(truth[:, column]), column]
+        if measured.size:
+            mean[column] = measured.mean()
+            median[column] = np.median(measured)
+        if measured.size > 1:
+            scale[column] = measured.std()
+    reliable = np.isfinite(scale) & (scale > 1e-6)
+    typical = float(np.median(scale[reliable])) if reliable.any() else 1.0
+    floor = max(1e-6, 0.01 * typical)
+    scale = np.where(reliable, np.maximum(scale, floor), typical)
+    return {"mean": mean, "scale": scale, "median": median, "scale_fitted": reliable}
+
+
 def target_scalers(data):
-    result = {}
-    for m in MODALITIES:
-        tables = []
-        for sex in range(2):
-            truth = data.truth[m][data.training & (data.sex == sex)]
-            mean = np.zeros(truth.shape[1])
-            scale = np.full(truth.shape[1], np.nan)
-            median = np.full(truth.shape[1], np.nan)
-            for column in range(truth.shape[1]):
-                measured = truth[np.isfinite(truth[:, column]), column]
-                if measured.size:
-                    mean[column] = measured.mean()
-                    median[column] = np.median(measured)
-                if measured.size > 1:
-                    scale[column] = measured.std()
-            reliable = np.isfinite(scale) & (scale > 1e-6)
-            typical = float(np.median(scale[reliable])) if reliable.any() else 1.0
-            floor = max(1e-6, 0.01 * typical)
-            scale = np.where(reliable, np.maximum(scale, floor), typical)
-            tables.append(
-                {"mean": mean, "scale": scale, "median": median, "scale_fitted": reliable}
-            )
-        result[m] = tables
-    return result
+    return {
+        m: [
+            _fit_target_scaler(data.truth[m][data.training & (data.sex == sex)]) for sex in range(2)
+        ]
+        for m in MODALITIES
+    }
 
 
-def make_flow(data, settings, device):
+def make_flow(data, settings, device, *, directional=True):
     flow = MultimodalDiT(
         n_embed=128,
         n_embed_input=32,
@@ -384,6 +418,7 @@ def make_flow(data, settings, device):
         condition_strategy="joint",
         donor_feature_dim=67 + len(data.states),
         donor_dropout_prob=0.15,
+        directional_donor_projection=directional,
     ).to(device)
     use_sdpa(flow, settings.sdpa)
     return flow
@@ -398,7 +433,7 @@ def _opposite(modality):
 
 
 class TranslationRun:
-    def __init__(self, data, output, settings, device):
+    def __init__(self, data, output, settings, device, *, legacy=False, train_pb=False):
         self.data, self.settings, self.device = data, settings, device
         ae_path = output / "stage1/best.ckpt"
         self.ae = load_ae(data, settings, device, ae_path)
@@ -407,9 +442,17 @@ class TranslationRun:
         )
         self.ae_hash = _file_hash(ae_path)
         self.stats = latent_stats(data, self.latents, device)
-        self.context = {m: DonorContext(data, self.latents[m]) for m in MODALITIES}
+        self.context = {
+            m: DonorContext(data, self.latents[m], standardize=not legacy) for m in MODALITIES
+        }
         self.scalers = target_scalers(data)
-        self.flow = make_flow(data, settings, device)
+        self.flow = make_flow(data, settings, device, directional=not legacy)
+        if train_pb:
+            self.train_truth = {m: data.training_targets(m) for m in MODALITIES}
+            self.pb_scales = {
+                m: _fit_target_scaler(self.train_truth[m][data.training])["scale"]
+                for m in MODALITIES
+            }
 
     def latent(self, modality, rows):
         return _tensor(self.latents[modality][rows], self.device)
@@ -417,8 +460,13 @@ class TranslationRun:
     def condition(self, modality, rows, replacement=None, *, zero=False):
         condition = {"cell_type": _tensor(self.data.state[rows], self.device)}
         if not zero:
-            donor_rows = rows if replacement is None else replacement
-            condition["donor"] = _tensor(self.context[modality].rows(donor_rows), self.device)
+            context = self.context[modality]
+            values = (
+                context.rows(rows)
+                if replacement is None
+                else context.full_group(replacement, self.data.state[rows])
+            )
+            condition["donor"] = _tensor(values, self.device)
         return condition
 
     def generate(self, source, rows, steps, *, initial=None, replacement=None, zero=False):
@@ -474,31 +522,35 @@ class TranslationRun:
         )[MODALITIES.index(target)]
         return F.mse_loss(predicted.float(), z - noise)
 
-    def pb(self, source, groups, rng):
+    def pb(self, source, group, rng):
         target = _opposite(source)
-        donor, state, features = groups[int(rng.integers(len(groups)))]
+        donor, state, features = group
         candidates = self.data.groups[(donor, state)]
         rows = rng.choice(candidates, min(len(candidates), self.settings.pb_cells), replace=False)
         raw, endpoint = self.generate(source, rows, self.settings.pb_steps)
         prediction = self.read(target, donor, state, raw, endpoint, features)
-        truth = _tensor(self.data.truth[target][donor, features].astype(np.float32), self.device)
+        truth = _tensor(self.train_truth[target][donor, features].astype(np.float32), self.device)
         scale = _tensor(
-            self.scalers[target][self.data.sex[donor]]["scale"][features].astype(np.float32),
+            self.pb_scales[target][features].astype(np.float32),
             self.device,
         )
-        return F.huber_loss((prediction.float() - truth) / scale, torch.zeros_like(truth)), (
-            donor,
-            state,
-        )
+        return F.huber_loss((prediction.float() - truth) / scale, torch.zeros_like(truth))
 
     def eligible_groups(self, source):
         target = _opposite(source)
+        by_state = {
+            state: np.asarray(
+                [i for i, spec in enumerate(self.data.specs[target]) if spec["state"] == label],
+                dtype=np.int64,
+            )
+            for state, label in enumerate(self.data.states)
+        }
         groups = []
         for (donor, state), rows in self.data.groups.items():
             if len(rows) < self.settings.min_cells or not self.data.training[donor]:
                 continue
-            features = self.data.features(target, donor, state)
-            observed = features[np.isfinite(self.data.truth[target][donor, features])]
+            features = by_state[state]
+            observed = features[np.isfinite(self.train_truth[target][donor, features])]
             if len(observed):
                 groups.append((donor, state, observed))
         if not groups:
@@ -512,6 +564,11 @@ def _grad_norm(loss, parameters, *, retain=True):
     return float(torch.stack(available).sum().sqrt()) if available else 0.0
 
 
+def _group_order(n, rng):
+    while True:
+        yield from rng.permutation(n)
+
+
 def train_flow(pack, output, settings, device):
     output = Path(output)
     stage = output / "stage2"
@@ -520,20 +577,33 @@ def train_flow(pack, output, settings, device):
         raise FileExistsError(f"Stage 2 already complete: {stage}")
     rng = np.random.default_rng(settings.seed)
     torch.manual_seed(settings.seed)
-    with PackedCima(pack) as data:
-        run = TranslationRun(data, output, settings, device)
+    with PackedCima(pack, preload=settings.preload_counts) as data:
+        run = TranslationRun(data, output, settings, device, train_pb=True)
+        ema = deepcopy(run.flow).eval().requires_grad_(False)
         optimizer = torch.optim.AdamW(run.flow.parameters(), lr=settings.flow_lr, weight_decay=1e-4)
         parameters = tuple(p for p in run.flow.parameters() if p.requires_grad)
         fit_rows = np.flatnonzero(data.training[data.donor])
-        batches = _training_batches(fit_rows, settings.batch_size, rng)
+        batches = {
+            m: _training_batches(fit_rows, settings.flow_batch_size, rng) for m in MODALITIES
+        }
         eligible = {m: run.eligible_groups(m) for m in MODALITIES}
+        orders = {m: _group_order(len(eligible[m]), rng) for m in MODALITIES}
+        visits = {m: np.zeros(len(eligible[m]), dtype=np.int64) for m in MODALITIES}
+        updates = settings.m1b_steps // settings.pb_every
         run.flow.train()
         log_path = stage / "metrics.jsonl"
         started = time.perf_counter()
         pb_updates = 0
+        _log(
+            log_path,
+            pb_slots_per_direction=updates * settings.pb_groups_per_direction,
+            eligible_groups={direction_for(m): len(eligible[m]) for m in MODALITIES},
+        )
         for step in range(1, settings.m1a_steps + settings.m1b_steps + 1):
-            rows = next(batches)
-            source = MODALITIES[int(rng.integers(2))]
+            if step % 2 == 1:
+                direction_order = rng.permutation(MODALITIES)
+            source = str(direction_order[(step - 1) % 2])
+            rows = next(batches[source])
             stage_step = step - settings.m1a_steps
             use_pb = stage_step > 0 and stage_step % settings.pb_every == 0
             optimizer.zero_grad(set_to_none=True)
@@ -541,21 +611,27 @@ def train_flow(pack, output, settings, device):
                 fm = run.fm(source, rows)
                 loss, record = fm, {"fm_loss": float(fm.detach()), "source": source}
                 if use_pb:
-                    parts = {m: run.pb(m, eligible[m], rng) for m in MODALITIES}
-                    pb = settings.pb_weight * (parts["rna"][0] + parts["atac"][0]) / 2.0
+                    parts = {}
+                    record["pseudobulk"] = {}
+                    for m in MODALITIES:
+                        selected = [
+                            next(orders[m]) for _ in range(settings.pb_groups_per_direction)
+                        ]
+                        np.add.at(visits[m], selected, 1)
+                        groups = [eligible[m][i] for i in selected]
+                        parts[m] = torch.stack([run.pb(m, group, rng) for group in groups]).mean()
+                        record["pseudobulk"][direction_for(m)] = {
+                            "loss": float(parts[m].detach()),
+                            "groups": [
+                                (data.donors[d]["id"], data.states[c]) for d, c, _ in groups
+                            ],
+                        }
+                    pb = settings.pb_weight * (parts["rna"] + parts["atac"]) / 2.0
                     loss = fm + pb
                     pb_updates += 1
-                    record["pseudobulk"] = {
-                        direction_for(m): {
-                            "loss": float(parts[m][0].detach()),
-                            "donor": data.donors[parts[m][1][0]]["id"],
-                            "state": data.states[parts[m][1][1]],
-                        }
-                        for m in MODALITIES
-                    }
             if use_pb and (pb_updates == 1 or pb_updates % settings.log_every == 0):
                 fm_norm, pb_norm = (_grad_norm(value, parameters) for value in (fm, pb))
-                norms = {m: _grad_norm(parts[m][0], parameters) for m in MODALITIES}
+                norms = {m: _grad_norm(parts[m], parameters) for m in MODALITIES}
                 if not all(np.isfinite(x) and x > 0 for x in (pb_norm, *norms.values())):
                     raise RuntimeError(f"Invalid pseudobulk gradient norms: {norms}")
                 record.update(
@@ -571,6 +647,7 @@ def train_flow(pack, output, settings, device):
                 parameters, settings.grad_clip, error_if_nonfinite=True
             )
             optimizer.step()
+            update_ema_model(ema, run.flow, settings.ema_decay)
             if step == 1 or step % settings.log_every == 0 or use_pb and pb_updates == 1:
                 _log(
                     log_path,
@@ -583,10 +660,22 @@ def train_flow(pack, output, settings, device):
                 )
             if step in (settings.m1a_steps, settings.m1a_steps + settings.m1b_steps):
                 name = "m1a" if step == settings.m1a_steps else "m1b"
+                coverage = {
+                    direction_for(m): {
+                        "eligible": len(v),
+                        "visited": int(np.count_nonzero(v)),
+                        "min_visits": int(v.min()),
+                        "max_visits": int(v.max()),
+                    }
+                    for m, v in visits.items()
+                }
+                _log(log_path, step=step, checkpoint=name, pb_coverage=coverage)
                 _save(
                     stage / f"{name}.ckpt",
                     {
-                        "weights": run.flow.state_dict(),
+                        "weights": ema.state_dict(),
+                        "weight_kind": "ema",
+                        "pb_coverage": coverage,
                         "pack_id": data.meta["id"],
                         "ae_sha256": run.ae_hash,
                         "step": step,

@@ -7,6 +7,8 @@ block_rows: 2048
 settings:
   seed: 42
   batch_size: 32
+  flow_batch_size: 128
+  preload_counts: true
   cache_batch_size: 64
   ae_steps: 30000
   ae_validate_every: 5000
@@ -15,7 +17,9 @@ settings:
   ae_lr: 0.0002
   flow_lr: 0.0002
   grad_clip: 1.0
-  pb_every: 8
+  ema_decay: 0.999
+  pb_every: 4
+  pb_groups_per_direction: 2
   pb_cells: 8
   pb_steps: 4
   pb_weight: 0.25

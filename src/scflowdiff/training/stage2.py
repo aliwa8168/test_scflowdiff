@@ -25,7 +25,7 @@ from scflowdiff.core.latent_cache import (
 )
 from scflowdiff.core.layers import InputTransformerAE
 from scflowdiff.core.multimodal_ae import MultimodalAE
-from scflowdiff.core.nnets import Decoder, Encoder, MultimodalDiT
+from scflowdiff.core.nnets import Decoder, Encoder, MultimodalDiT, update_ema_model
 from scflowdiff.core.stochastic_layers import (
     BernoulliTransformerLayer,
     NegativeBinomialTransformerLayer,
@@ -297,18 +297,6 @@ def flow_loss_conditional(
         loss = 0.5 * (loss_rna + loss_atac)
         mode = "joint"
     return loss, {"mode": mode, "t_mean": float(t.detach().mean().cpu())}
-
-
-@torch.no_grad()
-def update_ema_model(
-    ema_model: MultimodalDiT,
-    model: MultimodalDiT,
-    decay: float,
-) -> None:
-    for ema_parameter, parameter in zip(ema_model.parameters(), model.parameters(), strict=True):
-        ema_parameter.mul_(decay).add_(parameter.detach(), alpha=1.0 - decay)
-    for ema_buffer, buffer in zip(ema_model.buffers(), model.buffers(), strict=True):
-        ema_buffer.copy_(buffer)
 
 
 @torch.no_grad()

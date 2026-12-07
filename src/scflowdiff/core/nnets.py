@@ -225,6 +225,7 @@ class MultimodalDiT(nn.Module):
         backbone: Literal["flat", "uvit"] = "flat",
         donor_feature_dim: int = 0,
         donor_dropout_prob: float = 0.15,
+        directional_donor_projection: bool = False,
     ):
         super().__init__()
         if backbone not in {"flat", "uvit"}:
@@ -310,11 +311,22 @@ class MultimodalDiT(nn.Module):
         self.donor_dropout_prob = donor_dropout_prob
         self.donor_projection = None
         if donor_feature_dim:
-            self.donor_projection = nn.Sequential(
-                nn.Linear(donor_feature_dim, n_embed), nn.SiLU(), nn.Linear(n_embed, n_embed)
-            )
-            nn.init.zeros_(self.donor_projection[-1].weight)
-            nn.init.zeros_(self.donor_projection[-1].bias)
+
+            def projection(normalize):
+                layers = [nn.LayerNorm(donor_feature_dim)] if normalize else []
+                layers.extend(
+                    (nn.Linear(donor_feature_dim, n_embed), nn.SiLU(), nn.Linear(n_embed, n_embed))
+                )
+                nn.init.zeros_(layers[-1].weight)
+                nn.init.zeros_(layers[-1].bias)
+                return nn.Sequential(*layers)
+
+            if directional_donor_projection:
+                self.donor_projection = nn.ModuleDict(
+                    {direction: projection(True) for direction in ("rna_to_atac", "atac_to_rna")}
+                )
+            else:
+                self.donor_projection = projection(False)
 
     def _iter_block_dicts(self):
         if self.backbone == "flat":
@@ -506,7 +518,14 @@ class MultimodalDiT(nn.Module):
         if condition_embedding is not None:
             t_embedding = t_embedding + condition_embedding
         if self.donor_projection is not None and condition and "donor" in condition:
-            donor = self.donor_projection(condition["donor"]).unsqueeze(1)
+            projection = self.donor_projection
+            if isinstance(projection, nn.ModuleDict):
+                if mode not in ("rna_to_atac", "atac_to_rna"):
+                    raise ValueError(
+                        "A directional donor condition requires an explicit translation direction"
+                    )
+                projection = projection[mode]
+            donor = projection(condition["donor"]).unsqueeze(1)
             if force_drop_ids and self.donor_dropout_prob:
                 keep = torch.rand((len(donor), 1, 1), device=donor.device)
                 donor = donor * (keep >= self.donor_dropout_prob)
@@ -541,3 +560,15 @@ class MultimodalDiT(nn.Module):
         out_atac = self.final_layer_atac(h_atac, t_embedding)
 
         return out_rna, out_atac
+
+
+@torch.no_grad()
+def update_ema_model(
+    ema_model: MultimodalDiT,
+    model: MultimodalDiT,
+    decay: float,
+) -> None:
+    for ema_parameter, parameter in zip(ema_model.parameters(), model.parameters(), strict=True):
+        ema_parameter.mul_(decay).add_(parameter.detach(), alpha=1.0 - decay)
+    for ema_buffer, buffer in zip(ema_model.buffers(), model.buffers(), strict=True):
+        ema_buffer.copy_(buffer)
