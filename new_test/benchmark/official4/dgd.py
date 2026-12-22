@@ -1,0 +1,78 @@
+"""Run DGD.train and DGD.predict_new with the official unimodal data path."""
+import sys
+from types import SimpleNamespace
+import torch
+import numpy as np
+import pandas as pd
+from scipy import sparse
+from anndata import AnnData
+from main import BASE, MODS, DIMS
+
+sys.path.insert(0,str(BASE/"model/multiDGD/src"))
+from multiDGD import DGD
+from multiDGD.nn._decoder import Decoder
+from multiDGD.latent import GaussianMixture
+
+def dataset(matrices, axes, splits, mods):
+    index = [x for m in mods for x in axes[m]]
+    var = pd.DataFrame(dict(modality=[m for m in mods for _ in axes[m]]),index=index)
+    obs = pd.DataFrame({"train_val_test":splits},index=np.arange(len(splits)).astype(str))
+    return AnnData(sparse.hstack(matrices,format="csr"),obs=obs,var=var)
+
+def fit(train,val,axes,path,smoke):
+    x = dataset([sparse.vstack([a,b],format="csr") for a,b in zip(train,val)],axes,
+                ["train"]*train[0].shape[0]+["validation"]*val[0].shape[0],MODS)
+    # Only use the number of annotated states, never donor-level labels as input.
+    net = DGD(x,parameter_dictionary={"n_components":21},random_seed=42,
+              save_dir=str(path)+"/",model_name="dgd")
+    assert net.train_set.modalities == MODS and net.param_dict["sd_mean"]==.02
+    assert net.train_set.n_sample==train[0].shape[0] and net.val_set.n_sample==val[0].shape[0]
+    w = next(net.decoder.parameters())
+    before = w.detach().clone()
+    net.train(n_epochs=1 if smoke else 500,stop_with="loss",stop_after=10,train_minimum=50)
+    assert not torch.equal(w,before) and all(torch.isfinite(t).all() for t in net.parameters())
+    assert np.isfinite(net.history["reconstruction_loss"]).all()
+    net.save()
+    net.history.to_csv(path/"training_history.tsv",sep="\t",index=False)
+    # Save a compact copy so inference does not require loading 562648 training embeddings.
+    torch.save(dict(decoder=net.decoder.state_dict(),gmm=net.gmm.state_dict(),
+                    settings={k:net.param_dict[k] for k in
+                              ["n_hidden","n_units","n_hidden_modality","n_features_per_modality",
+                               "modalities","decoder_width","latent_dimension","n_components",
+                               "softball_scale","softball_hardness","sd_mean","sd_sd","dirichlet_a"]}),
+               path/"inference.pt")
+    return {"epochs":int(net.history["epoch"].nunique()),"batch":128,"gmm":21,
+            "patience":10,"minimum":50,"source_optimization":20}
+
+class Predictor(DGD):
+    """DGD requires the training modalities but not the individual training embeddings."""
+    def __init__(self,ckpt):
+        torch.nn.Module.__init__(self)
+        p = self.param_dict = ckpt["settings"]
+        self.train_set = SimpleNamespace(modalities=p["modalities"])
+        self._scaling = "sum"
+        self.correction_gmm = None
+        self.decoder = Decoder(p["latent_dimension"],p)
+        self.gmm = GaussianMixture(p["n_components"],p["latent_dimension"],
+            mean_init=(p["softball_scale"],p["softball_hardness"]),sd_init=(p["sd_mean"],p["sd_sd"]),
+            weight_alpha=p["dirichlet_a"])
+        for key in ["decoder","gmm"]:
+            module = getattr(self,key)
+            module.load_state_dict(ckpt[key],strict=True)
+            module.cuda().eval().requires_grad_(False)
+
+    def save(self,*args,**kwargs):
+        # Upstream predict_new unconditionally saves the test embedding over the model.
+        # The trained checkpoint must stay read-only.
+        pass
+
+def load(path,axes):
+    net = Predictor(torch.load(path/"inference.pt",map_location="cpu",weights_only=True))
+    def predict(i,x):
+        source = dataset([x],axes,["test"]*x.shape[0],[MODS[i]])
+        with torch.enable_grad():
+            net.predict_new(testdata=source,n_epochs=20)
+        assert net.test_modality_translator==[i]
+        with torch.no_grad():
+            return net.decoder(net.test_rep.z)[1-i].cpu().numpy()
+    return predict

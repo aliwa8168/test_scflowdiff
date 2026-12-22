@@ -1,0 +1,21 @@
+{
+  "dataset": "cima",
+  "datasets": {
+    "cima": {
+      "paired": "cima/cima_paired_max2000_per_donor_seed42.h5mu",
+      "test_key": "test78",
+      "clock_root": "cima/downstream/immune_age/seed42",
+      "only": {
+        "rna": "rna_only/cima_rna_only_27_donors.h5ad",
+        "atac": "atac_only/cima_atac_only_7_donors.h5ad"
+      }
+    },
+    "openproblem": {"paired": "openproblem/openproblem_filtered.h5mu"}
+  },
+  "gshift_dim": 32,
+  "agop": "auto",
+  "coefficients": {
+    "rna":  {"rec": 1.0, "kl": 0.039, "level": 0.020, "diff": 0.280, "rep": 0.005, "var": 0.100, "tail": 0.0078},
+    "atac": {"rec": 1.0, "kl": 0.024, "level": 0.039, "diff": 0.145, "rep": 0.016, "var": 0.094, "tail": 0.012}
+  }
+}

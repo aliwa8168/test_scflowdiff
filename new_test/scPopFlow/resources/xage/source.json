@@ -1,0 +1,53 @@
+{
+  "repo": "aliwa8168/XAge-Multiomics",
+  "commit": "abde837be88e2a640dcdf07089366c177d45f79f",
+  "source": "scFlowDiff/pretrained/downstream/immune_age/seed42/clocks",
+  "original_blobs": {
+    "clocks/female/ATAC/model.joblib": "0ed92aa55db3763c3a09f7ee391eee95f6d7b1db",
+    "clocks/female/ATAC/selected_feature_medians.parquet": "6bcf81b6bbe8851a9b35ddbc503c6726fff92f81",
+    "clocks/female/ATAC/selected_features_500.csv": "198afafbe420a2cdaa11495c0bf43824ad43a3a9",
+    "clocks/female/Fusion/model.joblib": "88f8d730c841cb6a24506b1e15e697161fb5b792",
+    "clocks/female/Fusion/selected_feature_medians.parquet": "dee064895fbde4c4b2d7a3ad5be6a22919496e2b",
+    "clocks/female/Fusion/selected_features_500.csv": "1090e4d05114350e7468973121ce44f421297de1",
+    "clocks/female/RNA/model.joblib": "316216f7326769c12af1b9e4ed5e5ce41f38de29",
+    "clocks/female/RNA/selected_feature_medians.parquet": "38c935ef51573b018ceceea68860d9231cbbcccf",
+    "clocks/female/RNA/selected_features_500.csv": "2f64bc201c97349974f4dff4f466faa5d60fc1ec",
+    "clocks/male/ATAC/model.joblib": "9e6a91d8d1c022b2faae68cf1b31d1003d14171e",
+    "clocks/male/ATAC/selected_feature_medians.parquet": "f6ac585ff15bf318d386d7b61bbf1577e56c33f7",
+    "clocks/male/ATAC/selected_features_500.csv": "66d4753b9e99179ecfa767d50840a911fdf8d9d9",
+    "clocks/male/Fusion/model.joblib": "7931e88c6b817af99a652c3bda59552766ff8c01",
+    "clocks/male/Fusion/selected_feature_medians.parquet": "34baefe6d3d7f65d9fefb566e45cebe898f78d6f",
+    "clocks/male/Fusion/selected_features_500.csv": "b1761cef3fc5a2e40c23ed67d7a10d192edc0643",
+    "clocks/male/RNA/model.joblib": "4420e93140750c3d32db1ec06a21bc20bb0eac95",
+    "clocks/male/RNA/selected_feature_medians.parquet": "b96fed040af290fa7b3d2c687f5fd8cdffc9d0d4",
+    "clocks/male/RNA/selected_features_500.csv": "ef599fcffdcd8bb658b0a499e413e07b831f567b"
+  },
+  "files": {
+    "clocks/female/RNA/model.npz": "6011165c075e30bd8f20e2edca3e5919acd3a1e1d3dc0298fbcdc5448b0777d3",
+    "clocks/female/ATAC/model.npz": "d072401b1cd4924ec24fc9ab71d5058741bc49653fd8c5de8529be6ff09568de",
+    "clocks/female/Fusion/model.npz": "e64bbbffdd8b45666b2f0c4a09134b27863e35cbd0d7a5c105d8a4031d76f791",
+    "clocks/male/RNA/model.npz": "3c8b2611e491ac3ac0900e875e2e4ea44b9d5dee60ef8969d93ee0e1b2973768",
+    "clocks/male/ATAC/model.npz": "4842e80faebaf9085f53ac6c426594236c4af0bce0d0441cbce53a0b58cce24a",
+    "clocks/male/Fusion/model.npz": "4dda86e669f1efad3130451433fa0031d13027b09d9ac5d3de689f858b8af943"
+  },
+  "data": {
+    "female/candidates/atac_candidates_development.parquet": "7dac4acc5cd2f6ad6335c8bcad1374a6a65b2f39",
+    "female/candidates/atac_candidates_locked_test.parquet": "b341ed1a8dc044ba232dd6460ba8f89556b1902b",
+    "female/candidates/rna_candidates_development.parquet": "e0b4d6616da1f1c64908cbde906eb68316ace31d",
+    "female/candidates/rna_candidates_locked_test.parquet": "7abc1ba3cb5e73b41fdc0701b68e96694c1dbe63",
+    "female/feature_contract.json": "e8947d8ff6d9e85030f9fa1e6c62d25a51443bd3",
+    "female/targets/target_atac_feature_order.csv": "d1e522d97d6683d1784def1ecf5867e3cc90019b",
+    "female/targets/target_rna_feature_order.csv": "08eb60057bc3665308c3d324e5318b8192cd2c8c",
+    "male/candidates/atac_candidates_development.parquet": "aee2de4196b0adb4209ed4845879072fc3d6f7c5",
+    "male/candidates/atac_candidates_locked_test.parquet": "65ce4bf7969f38117294b8d40d846023f9c029fd",
+    "male/candidates/rna_candidates_development.parquet": "c5ce1f30a43fb371a779f00dee76514ab4a0775b",
+    "male/candidates/rna_candidates_locked_test.parquet": "d12bea3c5735bfb6c5c854e9a37b3628e1d6e784",
+    "male/feature_contract.json": "b1aaf91aeb747f71546f4a973427fec56dc97712",
+    "male/targets/target_atac_feature_order.csv": "b4aa242e179aeb20dfab4ce135e0d8dfe48cde40",
+    "male/targets/target_rna_feature_order.csv": "69d8aae766fc399dcce839125d8026ddda985b66",
+    "rna_external_transform.csv.gz": "683dd00ad8883905cef955581a0aaf8401654941",
+    "splits/female_split.csv": "f1a0bc51ad2884aab591c755c03d9be42d553e40",
+    "splits/male_split.csv": "40a7b6b69f6a84f422b2a9c04fa2d4b262ad038b",
+    "splits/split_manifest.json": "3120c182d7362e81caf6a9e17bb12310eaa6df93"
+  }
+}

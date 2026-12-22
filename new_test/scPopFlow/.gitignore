@@ -1,0 +1,19 @@
+runs/
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+.pytest_cache/
+*.npy
+*.partial
+*.log
+# Local research records contain donor-level data.
+experiments/
+results/
+weights/
+*.egg-info/
+build/
+dist/
+
+data_root.txt
+data/
