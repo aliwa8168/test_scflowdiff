@@ -149,11 +149,11 @@ class NB_Layer(nn.Module):
             requires_grad=True)
         self._scaling_type = scaling_type
         if self._scaling_type == 'sum': # could later re-implement more scalings, but sum is arguably the best so far
-            self._activation = 'softmax'
+            self._activation = 'sigmoid'
     
     def forward(self, x):
         '''forward pass through the NB layer'''
-        return F.softmax(x,dim=-1)
+        return torch.sigmoid(x)
     
     @staticmethod
     def rescale(scaling_factor,model_output):

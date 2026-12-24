@@ -14,7 +14,6 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0,str(HERE))
 import json
-from report import MODELS, sha, check, obj, build
 
 SUITE = ROOT/"model/benchmark/scheme_official4"
 ADAPTER = ROOT/"model/benchmark/official4"
@@ -22,7 +21,8 @@ POP = ROOT/"model/scPopFlow"
 BATCH = ROOT/"output/summary/five"
 GPU = "GPU-a03c9722-3bc7-c1ed-1d99-b492d649caf7"
 sys.path.insert(0,str(SUITE))
-from common import ENVS, bundle
+from common import ENVS, bundle, sha, obj, MODELS
+from report import check, build
 sys.path.append(str(ADAPTER))
 from diffusion_schedule import verify_training
 
@@ -65,7 +65,6 @@ def verify_code():
 
 def preflight():
     check(ROOT==Path("/data/zhangbo/immuaging/XAge/04scFlowDiff/new_test"),"Wrong root")
-    check(tuple(ENVS)==MODELS[1:],"Model list changed")
     verify_code()
     uuid = subprocess.check_output(["nvidia-smi","-i","1","--query-gpu=uuid","--format=csv,noheader"],text=True).strip()
     check(uuid==GPU,"GPU1 UUID changed")
@@ -86,13 +85,15 @@ def preflight():
     for name in ENVS:
         path = ROOT/"model"/name
         repos[name] = subprocess.check_output(["git","-C",path,"rev-parse","HEAD"],text=True).strip()
-        check(not subprocess.check_output(["git","-C",path,"status","--porcelain","--untracked-files=no"]),
-              "Modified upstream model "+name)
-    # Use the same guard as the trainers without importing any model or touching CUDA.
     import ast
-    pins = next(ast.literal_eval(n.value) for n in ast.parse((ADAPTER/"main.py").read_text()).body
-                if isinstance(n,ast.Assign) and getattr(n.targets[0],"id",None)=="PINS")
-    check(repos==pins,"Changed official revisions")
+    import hashlib
+    pins = {n.targets[0].id:ast.literal_eval(n.value)
+            for n in ast.parse((ADAPTER/"main.py").read_text()).body
+            if isinstance(n,ast.Assign) and getattr(n.targets[0],"id",None) in ("PINS","SOURCE_DIGESTS")}
+    check(repos==pins["PINS"],"Changed upstream revisions")
+    for name in ENVS:
+        diff = subprocess.check_output(["git","-C",ROOT/"model"/name,"diff","--no-ext-diff","--binary","HEAD","--"])
+        check(hashlib.sha256(diff).hexdigest()==pins["SOURCE_DIGESTS"][name],"Changed source "+name)
     files = [SUITE/"SHA256SUMS",POP/"SERVER.sha256",ADAPTER/"run.sh",ROOT/"run_five.sh",
              HERE/"pipeline.py",HERE/"report.py",*(ADAPTER.glob("*.py")),
              *(ADAPTER/"envs").glob("*.txt"),ROOT/"data/train284/meta.json",ROOT/"data/dev32/meta.json"]
@@ -174,7 +175,7 @@ def launch(run,resume):
     try:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError:
-        raise SystemExit("A five-model batch is running. Use --status.")
+        raise SystemExit("A six-model batch is running. Use --status.")
     folder = BATCH/run
     check(folder.resolve()==folder,"Redirected batch path")
     if resume:
@@ -215,7 +216,7 @@ def cli():
     if args.status:
         if run=="latest":
             if not (BATCH/"latest.json").exists():
-                print("No five-model batch launched.")
+                print("No six-model batch launched.")
                 return
             run = obj(BATCH/"latest.json")["batch"]
         print((BATCH/run/"status.json").read_text())

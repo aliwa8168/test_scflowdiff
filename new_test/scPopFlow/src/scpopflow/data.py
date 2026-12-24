@@ -37,7 +37,7 @@ FLOW_GROUPS = 8
 
 
 def setup():
-    if any((RESULTS / p).exists() for p in ("report.lock.json", "translation.lock.json")):
+    if (RESULTS / "translation.lock.json").exists():
         raise RuntimeError("Training cannot overwrite a completed experiment.")
     for folder in (FLOW, ARM):
         folder.mkdir(exist_ok=True, parents=True)

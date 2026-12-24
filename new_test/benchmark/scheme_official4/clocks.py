@@ -1,10 +1,10 @@
 """Locked server XAge. Make all predictions before opening age labels."""
-import json
+from functools import lru_cache
 import joblib
 import numpy as np
 import pandas as pd
 import h5py
-from common import MODES, CASES, DIRECTION, other, check, sha, lock, obj
+from common import ARMS, MODES, CASES, DIRECTION, other, check, sha, lock, obj
 from evaluation import immune_age as orig
 from scpopflow.prepare import text_field, normalize_sex
 from scpopflow.utils import RAW, CLOCK_DATA, RESOURCES, only_file
@@ -78,6 +78,15 @@ def readouts(clocks,g,src,observed,generated,real=None):
         preds.update(real_target=uni.predict(real[uni.cols]),real_fusion=combine(real))
     return preds
 
+@lru_cache(maxsize=4)
+def target_spec(g,m):
+    dev = pd.read_parquet(CLOCK_DATA/g/"candidates"/f"{m}_candidates_development.parquet")
+    order = pd.read_csv(CLOCK_DATA/g/"targets"/f"target_{m}_feature_order.csv",
+                        usecols=lambda k:k in ("feature","required_from_model"))
+    fixed = set(order.loc[~order.required_from_model,"feature"]) if "required_from_model" in order else set()
+    return dev,fixed
+
+
 def predict_case(spec,clocks,meta,case,src,info,n,panel):
     test = case=="test78"
     m = other(src)
@@ -90,10 +99,7 @@ def predict_case(spec,clocks,meta,case,src,info,n,panel):
         args = dict(sex=g,test=test,git=spec)
         observed = orig.real_features(src,names,**args)
         real = orig.real_features(m,names,**args) if test else None
-        dev = pd.read_parquet(CLOCK_DATA/g/"candidates"/f"{m}_candidates_development.parquet")
-        order = pd.read_csv(CLOCK_DATA/g/"targets"/f"target_{m}_feature_order.csv",
-                            usecols=lambda k:k in ("feature","required_from_model"))
-        fixed = set(order.loc[~order.required_from_model,"feature"]) if "required_from_model" in order else set()
+        dev,fixed = target_spec(g,m)
         # Fusion and the target-only clock often use very different lists of features.
         cols = list(dict.fromkeys(clocks[g,m.upper()].cols+
                     [c for c in clocks[g,"Fusion"].cols if is_target(c,m)]))
@@ -151,9 +157,9 @@ def compare(x):
                         target_clock_disagreement=y.target_clock_disagreement.mean()))
     return pd.DataFrame(out)
 
-def score(out,meta,panels,reps,translation_hash):
+def score(out,meta,panels,reps,translation_hash,frozen=None):
     out.mkdir(exist_ok=True)
-    spec,clocks = load_clocks(meta)
+    spec,clocks = frozen if frozen is not None else load_clocks(meta)
     path = out/"predictions.tsv"
     stamp = out/"predictions.lock.json"
     if not stamp.exists():
@@ -168,9 +174,12 @@ def score(out,meta,panels,reps,translation_hash):
     lock(stamp,dict(predictions=sha(path),translation=translation_hash,release=sha(SPEC),script=sha(__file__)))
     x = pd.read_csv(path,sep="\t",dtype={"donor":str})
     y = labels(spec)
-    check(len(y)==190 and len(x)==190*reps and not y.duplicated(KEYS).any() and
+    check(len(y)==sum(ARMS.values()) and len(x)==len(y)*reps and not y.duplicated(KEYS).any() and
           not x.duplicated(KEYS+["replicate"]).any(),"Donor keys")
+    check(set(x.replicate)==set(range(reps)) and
+          x.groupby(KEYS,dropna=False).size().eq(reps).all(),"Incomplete donor replicates")
     x = x.merge(y,on=KEYS,how="left",validate="many_to_one")
+    check(x.age.notna().all(),"Unmatched age labels")
     result = compare(x)
     check(len(result[result.sex=="all"])==4*reps,"Missing clock cohort")
     x.to_csv(out/"individual.tsv",sep="\t",index=False,na_rep="NA")

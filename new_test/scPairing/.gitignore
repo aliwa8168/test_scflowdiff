@@ -1,0 +1,14 @@
+results/
+notebooks/
+*.pyc
+*.txt
+*.pbs
+libraries/
+*/__pycache__
+*.sh
+*.out
+*/.ipynb_checkpoints
+src/benchmarking/wandb/
+benchmarking
+experiments
+*/scPairing.egg-info

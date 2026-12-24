@@ -1,24 +1,19 @@
-# CIMA 四个官方模型的服务器适配
+# CIMA 五个定量基线
 
-服务器根目录为 `/data/zhangbo/immuaging/XAge/04scFlowDiff/new_test`。训练与烟雾测试使用 `model/benchmark/official4/run.sh`。所有命令在服务器根目录执行，显式指定新批次名。脚本只使用 GPU1，模型依次执行。
+各仓库保留上游提交及本地源码改动。main.py 核对上游版本和本地差异的 SHA-256，训练记录标明 full_library_rate。报告时应注明定量改版。run.sh 负责选环境和 GPU1 串行锁，训练入口只读取 train284 与 dev32。
 
-## 数据和输出
+烟雾测试命令为 bash model/benchmark/official4/run.sh smoke ID multiDGD scPair scDiffusion-X scMM scPairing。使用新的 ID，在训练集前 512 行和验证集前 64 行上检查，重新加载后从单一来源分别预测 13 行。输出在 output/模型名/smoke/ID。
 
-输入固定为 data/train284 与 data/dev32，互斥供体划分，RNA 2283、ATAC 8979，训练时不读取测试集、外部人群或免疫年龄。训练入口不计算下游指标。烟雾模式截取两份矩阵前 512、64 行，用验证矩阵中的 8 行做单一源模态推理，核对大小、数值范围及权重重载。无逐细胞预测文件落盘。
+训练保留 2,283 个基因和 8,979 个峰的原始计数，用全库深度作为计数似然的曝光量。初始偏置只依据训练集。推理只传源模态矩阵和对应的源深度，输出每单位全库深度的期望计数。无补充类别和面板行和限制。
 
-- 冒烟命令为 `bash model/benchmark/official4/run.sh smoke ID MultiVI multiDGD scPair scDiffusion-X`。输出到 output/模型名/smoke/ID。
-- 以后启动全量训练时显式将 smoke 改为 train，使用全新的 ID。正式入口输出到 output/模型名/formal/ID，只在成功后生成 complete.json。日志、参数、源代码版本和权重摘要都在相同目录。已存在的目录不会被覆盖。
-- 仅用于后续的新版评价入口为 `model/benchmark/scheme_official4/scheme1.sh`。原版冻结的 scheme1 文件保留。新入口只加载正式产物，默认四个模型共用与 scPopFlow 相同的训练 ID，也可以用环境变量 OFFICIAL4_TRAIN_ID 指向另一批正式训练。four 表示四个基线，all 包含 scPopFlow。训练与评价均需显式调用。旧的 six、run_pairs 和旧版 worker 不适用。
-- 沿用原始冻结的聚合评价、时钟、检查和保留代码。将数据块直接按供体和状态汇总，原生输出均值供时钟使用，翻译分支执行统一的面板归一化。不要把二值可及概率当作定量读数解释。
-- 训练依赖在服务器 `model/benchmark/official4/envs`。W&B 禁用。bridge.py 从已校验的旧版评价源码一次性生成独立入口，拒绝覆盖已有版本。
+| 模型 | 训练与读出 |
+|---|---|
+| multiDGD | 双 NB，独立 sigmoid。训练、验证和新细胞潜变量拟合都按细胞对齐全库深度。新细胞只优化源模态 20 轮。batch 128，最多 500 轮，50 轮后开始记录长度为 10 的官方早停窗口。 |
+| scPair | 两个方向分别训练，双 NB，按特征学习离散度。使用原始峰计数，输出头为线性层和 sigmoid。每方向 batch 130，AdamW 1e-3，最多 1,000 轮，耐心 25 轮，每轮结束清理缓存。 |
+| scDiffusion-X | RNA NB 和 ATAC Poisson。AE 最多 50 轮，逐轮验证，耐心 10。扩散最多 100,000 步，线性衰减，每 10,000 步验证，耐心 6。保留 1,000 步引导采样。 |
+| scMM | 原生多模态 ELBO，RNA NB 和 ATAC ZINB。均值按每万读数参数化，推理取分布边际期望再除以 10,000，计入 ATAC 的非结构零概率。双路各 3 层，RNA 宽 500，ATAC 宽 100，潜变量 10 维，学习先验尺度。Adam AMSGrad 1e-4，每批 64，最多 100 轮。前 50 轮预热，从第 51 轮起以固定抽样的完整 Dev32 负 ELBO 选模，耐心 10 轮。 |
+| scPairing | 训练集分模态拟合 50 维截断 SVD，保存变换和标准化参数。保留对比学习与低维重建，启用定量解码器，RNA NB 和 ATAC Poisson。每批 2,000，Adam 初始学习率 0.005，每步乘 exp(-0.00006)，最多 300 轮。每 5 轮使用训练集变换和单模态预测，Dev32 双向分别按细胞和特征平均 NB 或 Poisson 负对数似然，再等权选模，耐心 6 次。仅计分使用目标计数和深度。 |
 
-## 官方路径及差异
+scMM 和 scPairing 均保存 Dev32 最优权重。complete.json 中的 details.validation 记录参与选模的损失、最优轮次、实际轮数和停止原因。吞吐测试记录单独存放在 output/模型名/throughput/批次名，不可用作正式权重。
 
-| 模型 | 训练 | 推理 |
-|---|---|---|
-| MultiVI | scvi-tools 1.5.3 的 MULTIVI.train。外部索引固定供体划分，128/批，500 轮上限，官方验证重建损失早停 | 官方 load 和两个 get_normalized 方法，缺失模态填零 |
-| multiDGD | DGD.train。21 个 GMM 成分，128/批，500 轮上限，最少 50 轮和 10 轮停止窗口 | 使用无训练样本嵌入的推理对象调用 DGD.predict_new。20 轮样本级优化，阻止该函数自动改写训练权重 |
-| scPair | scPair_object.train_predicting_networks。使用官方默认额外线性层、RNA ZINB、二值峰 Bernoulli、feature-cell 离散度。130/批，双向各最多 1000 轮，耐心值 25 | 直接构建与 data_loader_builder 相同格式的张量，按模型参数重建官方网络，用 reference_embeddings 和 predict。占位零矩阵只用于接口要求的反向分支 |
-| scDiffusion-X | Small LayerNorm AE 每批 256，最多 50 轮，按 Dev32 重建损失连续 10 轮未改善即停止。扩散每批 64，最多 100,000 步，学习率从 1e-4 按 100,000 步线性衰减。每 10,000 步检查一次固定时间步与噪声的 Dev32 去噪损失，连续 6 次未改善即停止。 | 两阶段各自选择最优验证权重，使用训练集潜变量尺度及最优原始扩散权重。保留 EMA。梯度引导 DDPM 1,000 步，强度 3，每个方向和队列生成一次。 |
-
-烟雾只验证有限样本计算路径。运行耗时、收敛效果和全量峰值显存不能从本次结果推断。
+scMM 和 scPairing 复用 xage-scpair 环境。统一评价见 ../scheme_official4/README.md，调度见 ../five/README.md。

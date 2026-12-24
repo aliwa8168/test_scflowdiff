@@ -23,7 +23,7 @@
 3. [RFM](../src/scpopflow/bridge.py) 估计群体中心。每名供体先按状态计算相对训练参考均值的源模态偏移，再对已观测状态等权平均。只在训练供体上拟合中心化 SVD，保留最多 32 个方向且不超过训练供体数减一。投影结果与局部均值、细胞组成 CLR 和性别共同作为 RFM 输入。
 4. [解码器](../src/scpopflow/decoder.py) 合并群体中心和残差。逐特征平移 logit，再通过 sigmoid 保证组内平均率与群体预测一致。输出仅包含目标特征，细胞行和可自由变化。
 
-两种数据使用[同一套按目标模态区分的损失系数](../resources/defaults.json)。`rna` 指生成 RNA，`atac` 指生成 ATAC。RNA 使用负二项重建、Poisson 测量。CIMA ATAC 使用 Poisson 重建、复合 Poisson 采样。二值 ATAC 使用 Bernoulli 观测。计数率群体散度除以观测率之和，二值群体散度除以观测概率的 `sum(p × (1-p))`。
+两种数据使用[同一套按目标模态区分的损失系数](../resources/defaults.json)。`rna` 指生成 RNA，`atac` 指生成 ATAC。RNA 使用负二项重建、Poisson 测量。CIMA ATAC 使用 Poisson 重建、复合 Poisson 方差项。二值 ATAC 使用 Bernoulli 观测。计数率群体散度除以观测率之和，二值群体散度除以观测概率的 `sum(p × (1-p))`。
 
 默认 `--agop auto` 在有效训练供体达到 16 名时更新一次核度量。某个状态至少有 16 名训练供体各贡献 20 个细胞时才计算该状态的重复性损失。两个解码头各自按验证集 EMA 分子损失选模，年龄 MAE 和测试集翻译指标不参与检查点选择。
 
@@ -33,27 +33,6 @@
 
 各基线的服务器适配器按细胞等权聚合。其翻译分支先把细胞归一化为面板内比例，时钟分支平均原生输出。这里统一了组内细胞的权重。CIMA 的 scPopFlow 定量读出沿用全库分母，和服务器的面板相对谱属于不同尺度。
 
-## 评价口径
+## 推理和评价
 
-| 数据 | 分布指标 | 群体谱指标 | 下游任务 |
-|---|---|---|---|
-| CIMA 配对测试集 | 单细胞采样三次，报告 MMD²、FD、iLISI 均值 | Bulk PCC、CT-PCC | 冻结 XAge |
-| CIMA 补充队列 | 缺少目标真值 | 缺少目标真值 | 冻结 XAge |
-| OpenProblems | 供体与状态聚合谱的 MMD²、FD | Bulk PCC、CT-PCC | 无 |
-
-CIMA 在供体与状态内按细胞等权聚合。RNA 计算细胞级对数表达期望，ATAC 在聚合后取对数。OpenProblems 对每个细胞做 L1 归一化，分组取均值后计算 `log1p(1e4 × p)`。保留至少 20 个细胞的组，使用训练组拟合的 PCA 和带宽。两种分布评价使用不同的观测单位，数值应在各自任务内比较。
-
-### 免疫年龄
-
-生成 ATAC 直接使用模型的等权细胞谱，推理不会读取目标 ATAC 深度。冻结 XAge 的实测 ATAC 特征遵循原时钟的深度加权定义。两者仍有统计口径差异，MAE 反映生成结果直接接入冻结时钟的表现。
-
-- `Unimodal` 使用真实源模态，`scPopFlow` 使用真实源模态和生成目标的融合时钟。
-- `GeneratedTarget` 只把生成目标送入对应的单模态时钟。配对测试集的 `RealTarget` 是实测目标时钟，`RealFusion` 是实测双模态融合时钟。
-
-## 文件与复核
-
-每个实验的 `weights/` 保存三个模型文件、`preprocess.npz` 和哈希清单。推理前按清单核验。调用 `Translator().predict(...)` 时，输入特征顺序按预处理包排列，供体和状态索引从零开始。返回供体 × 状态 × 特征的聚合谱和最大行和。重现随机上下文需要相同的供体编号、队列和细胞行序。
-
-输出表位于 `results/translation/summary.tsv` 和 CIMA 的 `results/immune_age/summary.tsv`。CIMA 的翻译、时钟和报告全部通过校验后，流程仅清理本次清单登记的逐细胞 `rates.npy`，将哈希和释放字节数写入 `results/rates_cleanup.json`。中断时保留可恢复的文件。OpenProblems 以 `destination=groups, return_panel=False` 在内存中分组，跳过定量读出和 RNA 期望积分，不落盘逐细胞预测。
-
-当前 CIMA 模型的[第三阶段训练协议](../experiments/cima_cell_equal/runs/training/protocol.json)记录了复用的输入、源码哈希、损失系数和 ATAC 聚合方式。字段 `atac_aggregation` 为 `log1p_cpm_mean_cell_rate`。
+`Translator.predict` 接收按预处理包排序的源模态特征、深度及供体和状态信息。指定分组接收器后可直接聚合细胞输出。CIMA 翻译评价使用供体与细胞状态的面板相对谱，时钟读取 scPopFlow 的定量特征。两者共用一次推理。评价定义见 [统一评价](../../benchmark/scheme_official4/README.md)。

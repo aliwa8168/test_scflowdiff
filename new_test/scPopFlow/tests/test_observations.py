@@ -9,12 +9,10 @@ import numpy as np
 import torch
 from scipy.stats import nbinom, poisson
 
-from evaluation.openproblem import Profiles, real_profiles, scores
-from scipy.sparse import csr_matrix
 from scpopflow.bridge import fit_kernel, use_agop
 from scpopflow.decoder import logit_project
 from scpopflow.losses import (
-    expected_variance, profile_divergence, readout, rna_expect, sample_counts_torch,
+    expected_variance, profile_divergence, readout, rna_expect,
 )
 from scpopflow.models import SharedQuantitativeAE, observation_nll, observation_kinds
 from scpopflow.train import validation_score, weighted_loss
@@ -94,16 +92,7 @@ class Observations(unittest.TestCase):
         self.assertTrue(torch.isfinite(theta.grad).all())
         self.assertGreater(theta.grad.abs().sum().item(), 0)
 
-    def test_poisson_sampling_and_variance(self):
-        r = torch.tensor([[0.8, 0.75]]).expand(80000, -1)
-        def draw():
-            return sample_counts_torch("rna", r, 30, torch.Generator().manual_seed(7), None)
-        y = draw()
-        torch.testing.assert_close(y, draw(), atol=0, rtol=0)
-        self.assertGreater(y.sum(1).max(), 30)
-        torch.testing.assert_close(y.mean(0), r[0]*30, atol=0., rtol=.015)
-        torch.testing.assert_close((y/30).var(0), expected_variance(
-            "rna", r, 30, None), atol=0, rtol=.04)
+    def test_poisson_variance(self):
         a = torch.tensor([[.5, .6], [.25, .3]])
         depth = torch.tensor([20., 40.])
         torch.testing.assert_close(expected_variance("rna", a, depth, None),
@@ -184,8 +173,6 @@ class Observations(unittest.TestCase):
         torch.testing.assert_close(expected_variance("atac", p, 1., None, binary=True),
                                    p.var(0) + (p*(1-p)).mean(0))
         self.assertTrue(torch.isfinite(profile_divergence(torch.eye(2), p, binary=True)).all())
-        sampled = sample_counts_torch("atac", p, 12, torch.Generator(), None, binary=True)
-        self.assertTrue(((sampled == 0) | (sampled == 1)).all())
 
     def test_openproblem_donor_split_and_constant_sex(self):
         self.assertEqual(open_split(4), [2, 1, 1])
@@ -232,18 +219,3 @@ class Observations(unittest.TestCase):
             db = SimpleNamespace(raw=[a, a], val=np.arange(n), counts=np.full((n, 3), 25))
             self.assertAlmostEqual(validation_score(db, None, a, 0), 0.)
             self.assertGreater(validation_score(db, None, a+.01, 1), 0.)
-
-    def test_streaming_groups(self):
-        d = np.repeat([0, 1], 50)
-        s = np.tile(np.repeat([0, 1], 25), 2)
-        x = np.random.default_rng(7).uniform(size=(len(d), 4)).astype("f")
-        real, counts = real_profiles(csr_matrix(x), d, s, 2, 2)
-        sink = Profiles(d, s, 2, 2, 4)
-        sink[1::2] = x[1::2]
-        with self.assertRaises(ValueError):
-            sink.logged()
-        sink[0::2] = x[0::2]
-        vals = scores(real, sink.logged(), counts, (np.zeros(4), np.eye(4), 1.0))
-        self.assertAlmostEqual(vals["mmd2"], 0., places=10)
-        self.assertAlmostEqual(vals["bulk_pcc"], 1., places=8)
-        self.assertEqual(vals["groups"], 4)

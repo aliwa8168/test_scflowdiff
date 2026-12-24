@@ -91,20 +91,6 @@ def expected_variance(m, rates, depth, atac_q, *, binary=False):
     return r.var(dim=0, correction=1) + noise.mean(0)
 
 
-@torch.no_grad()
-def sample_counts_torch(m, rates, depth, generator, atac_q, *, binary=False):
-    """Poisson RNA counts or binary/compound-Poisson ATAC. No row closure."""
-    r, d = _inputs(rates, depth)
-    if _rna(m):
-        return torch.poisson(d * r, generator=generator)
-    if binary:
-        return torch.bernoulli(r, generator=generator)
-    mu = r * d
-    return torch.poisson(atac_q * mu, generator=generator) + 2 * torch.poisson(
-        0.5 * (1.0 - atac_q) * mu, generator=generator
-    )
-
-
 def profile_divergence(obs, avg, binary=False):
     """Normalize each group's divergence by its measured scale before donor weighting."""
     def term(x, y):

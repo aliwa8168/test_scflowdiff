@@ -3,7 +3,6 @@ import sys
 import torch
 from torch import distributed as dist
 from torch.utils.data import DataLoader
-import torch.nn.functional as F
 import numpy as np
 import yaml
 from main import BASE, DIMS, MODS
@@ -11,7 +10,6 @@ from diffusion_schedule import LR, DDPM_STEPS as STEPS, GUIDANCE, stages, verify
 ROOT = BASE/"model/scDiffusion-X"
 sys.path.insert(0,str(ROOT/"scdiffusionX/src"))
 import pytorch_lightning as pl
-from scvi.distributions import NegativeBinomial
 from scdiffusionX.Autoencoder.models.base.encoder_model import EncoderModel
 from scdiffusionX.DiffusionBackbone.multimodal_script_util import (
     create_model_and_diffusion,model_and_diffusion_defaults)
@@ -27,33 +25,17 @@ def normalized(i,x):
 def loader(xs,shuffle):
     def batch(rows):
         counts = {m:torch.from_numpy(a[rows].toarray()) for m,a in zip(MODS,xs)}
-        return dict(X=counts,X_norm={m:normalized(i,counts[m]) for i,m in enumerate(MODS)})
+        depth = {m:torch.from_numpy(xs.depth[i][rows,None]) for i,m in enumerate(MODS)}
+        return dict(X=counts,depth=depth,X_norm={m:normalized(i,counts[m]) for i,m in enumerate(MODS)})
     return DataLoader(range(xs[0].shape[0]),batch_size=256,shuffle=shuffle,
                       collate_fn=batch,pin_memory=True,num_workers=0)
-
-class CountAE(EncoderModel):
-    # Keep the official training_step, validation_step, encoder, decoder and optimizer.
-    # Evaluate the same Poisson likelihood via log_softmax to avoid underflow in log(rate).
-    def _step(self,batch,dataset_type):
-        z = self.encode(batch)
-        r,a = batch["X"]["rna"],batch["X"]["atac"]
-        mu = F.softmax(self.decoder["rna"](z["rna"]),dim=1) * r.sum(1,keepdim=True)
-        nb = -NegativeBinomial(mu=mu,theta=self.theta.exp()).log_prob(r).sum(1)
-        depth = a.sum(1,keepdim=True)
-        log_rate = F.log_softmax(self.decoder["atac"](z["atac"]),1)+depth.clamp_min(1).log()
-        pois = depth[:,0]-(a*log_rate).sum(1)+(a+1).lgamma().sum(1)
-        loss = nb.mean()+pois.mean()
-        if not torch.isfinite(loss):
-            raise FloatingPointError("Nonfinite AE loss")
-        self.log(dataset_type+"/loss",loss,on_epoch=True,batch_size=len(r))
-        return loss
 
 def new_ae():
     cfg = yaml.safe_load((ROOT/"script/training_autoencoder/configs/encoder/encoder_multimodal_small.yaml").read_text())
     assert all(cfg["encoder_kwargs"][m]["dims"][-1]==LATENT for m in MODS)
     assert cfg["encoder_multimodal_joint_layers"] is None and not cfg["covariate_specific_theta"]
     cfg["is_binarized"] = False
-    return CountAE(in_dim=dict(zip(MODS,DIMS)),encoder_type="learnt_autoencoder",
+    return EncoderModel(in_dim=dict(zip(MODS,DIMS)),encoder_type="learnt_autoencoder",
                    conditioning_covariate="unused",**cfg)
 
 def new_backbone():
@@ -126,6 +108,9 @@ def fit(train,val,axes,path,smoke):
     pl.seed_everything(42)
     ae_stage,df_stage = stages(smoke)
     ae = new_ae()
+    with torch.no_grad():
+        for i,m in enumerate(MODS):
+            ae.decoder[m].net[-1].bias.copy_(train.bias(i))
     selection = SelectAE(ae_stage)
     before = next(ae.encoder["rna"].parameters()).detach().clone()
     runner = pl.Trainer(accelerator="gpu",devices=1,max_epochs=ae_stage.limit,
@@ -206,7 +191,7 @@ def load(path,axes):
     # Match multimodal_translation.py: eval(), no optimizer, do not disable autograd.
     net.eval()
     @torch.no_grad()
-    def predict(i,x):
+    def predict(i,x,source_depth):
         v = torch.from_numpy(x.toarray()).float().cuda()
         src,tgt = MODS[i],MODS[1-i]
         z = ae.encoder[src](normalized(i,v))/scales[src]
@@ -215,7 +200,7 @@ def load(path,axes):
         pred = diff.conditional_p_sample_loop(net,shape,use_fp16=False,device=v.device,
                     model_kwargs={KEYS[i]:z.unsqueeze(1)},progress=False,class_scale=GUIDANCE)
         code = pred[KEYS[1-i]].squeeze(1)*scales[tgt]
-        # size factor 1 gives the native relative profile, without count sampling.
+        # The full-library rate does not require a target exposure.
         assert all(p.grad is None for p in net.parameters())
-        return ae.decoder[tgt](code).softmax(1).cpu().numpy()
+        return ae.decoder[tgt](code).sigmoid().cpu().numpy()
     return predict

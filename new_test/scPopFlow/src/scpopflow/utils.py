@@ -6,7 +6,6 @@ import math
 import os
 import stat
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parent
@@ -72,7 +71,6 @@ AE = CACHE / "encoder"
 OUT = RUNS / "training"
 FLOW = BASE / "runs/training/flow"
 ARM = OUT / "decoder"
-EVALUATION = RESULTS
 MODEL = "scPopFlow"
 
 
@@ -118,82 +116,6 @@ def safe_path(root, relative):
             )
     require(current.resolve().is_relative_to(root), "Path outside run")
     return current
-
-
-def expire(root, files, proof):
-    """Call only after validation of the run's result bundle. Never scan other runs."""
-    # Local implementation of the workspace retention contract.
-    root = Path(root).absolute()
-    require(
-        root.is_dir() and root.resolve() == root,
-        "Invalid or redirected experiment root",
-    )
-    require(files and proof, "Missing exports or evaluation evidence")
-    receipt = safe_path(root, "rates_cleanup.json")
-    fingerprint = {"evidence": proof, "expected": files}
-    if receipt.exists():
-        old = read(receipt)
-        require(
-            all(old[k] == v for k, v in fingerprint.items()),
-            "Changed run after cleanup",
-        )
-        if old["state"] == "complete":
-            return old
-    items = []
-    for name, h in files.items():
-        p = safe_path(root, name)
-        require(
-            p.name == "rates.npy" and p.parent.name in ("rna", "atac"),
-            "Unexpected filename",
-        )
-        if p.exists():
-            info = p.stat()
-            require(
-                stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
-                "Not a single regular file",
-            )
-            verify(p, h)
-            items.append((p, info))
-
-    def persist(value):
-        pending = receipt.with_suffix(".json.tmp")
-        with pending.open("x", encoding="utf8") as f:
-            json.dump(value, f, indent=2, allow_nan=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(pending, receipt)
-
-    result = dict(
-        **fingerprint,
-        state="verified",
-        bytes_removed=0,
-        present=[p.relative_to(root).as_posix() for p, _ in items],
-        time=datetime.now().astimezone().isoformat(),
-    )
-    if receipt.exists():
-        result["present"] = old["present"]
-        result["bytes_removed"] = old["bytes_removed"]
-    persist(result)
-    for p, info in items:
-        now = safe_path(root, p.relative_to(root)).stat()
-        require(
-            os.path.samestat(info, now)
-            and info.st_size == now.st_size
-            and info.st_mtime_ns == now.st_mtime_ns
-            and now.st_nlink == 1,
-            "Matrix changed during cleanup",
-        )
-        p.unlink()
-        result["bytes_removed"] += info.st_size
-        persist(result)
-    result["state"] = "complete"
-    persist(result)
-    return result
-
-
-def check(path, expected):
-    verify(path, expected)
-    return path
 
 
 def write(path, obj):
@@ -301,14 +223,6 @@ def decoder_selection(history):
     return dict(step=steps, validation=values, score=sum(values.values()) / len(values))
 
 
-def evaluation_complete(results):
-    if (results / "translation.lock.json").is_file():
-        return True
-    receipt = results / "rates_cleanup.json"
-    return ((results / "report.lock.json").is_file() and receipt.is_file()
-            and read(receipt)["state"] == "complete")
-
-
 def verify_release():
     """Verify all frozen artifacts and the signed-off outputs without loading donor data."""
     spec = read(WEIGHTS / "manifest.json")
@@ -352,17 +266,4 @@ def verify_release():
     if OPEN and (RESULTS / "translation.lock.json").exists():
         receipt = read(RESULTS / "translation.lock.json")
         verify_files(receipt["files"])
-    if (RESULTS / "report.lock.json").exists():
-        for key, h in read(RESULTS / "report.lock.json").items():
-            verify(safe_path(RESULTS, key), h)
-        receipt = read(RESULTS / "rates_cleanup.json")
-        require(
-            receipt["state"] == "complete"
-            and receipt["evidence"]["report"] == digest(RESULTS / "report.lock.json"),
-            "Cleanup incomplete",
-        )
-        require(
-            not any(safe_path(RESULTS, p).exists() for p in receipt["expected"]),
-            "Unexpected prediction matrix",
-        )
     print(MODEL, "verified", rel(WEIGHTS))

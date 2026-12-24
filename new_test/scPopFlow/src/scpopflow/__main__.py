@@ -1,4 +1,4 @@
-"""Train, evaluate and verify scPopFlow. Finished experiments are verified in place."""
+"""Prepare, train or verify scPopFlow. Evaluation belongs to the benchmark."""
 
 import argparse
 import os
@@ -10,7 +10,7 @@ from datetime import datetime
 def parse_args():
     p = argparse.ArgumentParser(prog="python -m scpopflow", description=__doc__)
     p.add_argument("command", nargs="?", default="run",
-                   choices=["prepare", "train", "evaluate", "run", "verify"])
+                   choices=["prepare", "train", "run", "verify"])
     p.add_argument("--dataset", choices=["cima", "openproblem"], help="CIMA by default")
     p.add_argument("--run-name", help="Separate full run under experiments/<dataset>_<name>")
     p.add_argument("--decoder-run", help="Stage 3 only, reusing the selected AE and Flow")
@@ -33,34 +33,25 @@ def module(name):
 
 
 def plan(command, results, reuse):
-    from .utils import evaluation_complete
-
-    if command == "verify" or evaluation_complete(results):
+    if command == "verify" or (results / "translation.lock.json").is_file():
         return ["verify"]
-    if (results / "report.lock.json").exists():
-        # Scoring finished but the verified cleanup was interrupted.
-        command = "evaluate"
     if command == "prepare":
         if reuse:
             raise ValueError("A decoder run reuses the prepared cache")
         return ["scpopflow.prepare"]
-    stages = []
-    if command in ("run", "train"):
-        if not reuse:
-            stages.extend(["scpopflow.prepare", "scpopflow.autoencoder", "scpopflow.flow"])
-        stages.append("scpopflow.train")
-    return stages + ["evaluation.evaluate", "verify"]
+    stages = [] if reuse else ["scpopflow.prepare", "scpopflow.autoencoder", "scpopflow.flow"]
+    return stages + ["scpopflow.train", "verify"]
 
 
 def record_launch(stages):
     """Save the first mutating invocation without replacing an existing run record."""
-    from .utils import BASE, CONFIG, DATASET, DEFAULTS, PACKAGE, PROJECT, WORK, digest, manifest, rel, write
+    from .utils import BASE, CONFIG, DATASET, DEFAULTS, PACKAGE, WORK, digest, manifest, rel, write
 
     path = WORK / "launch.json"
     if path.exists():
         return
     WORK.mkdir(parents=True, exist_ok=True)
-    code = sorted(PACKAGE.glob("*.py")) + sorted((PROJECT / "evaluation").glob("*.py"))
+    code = sorted(PACKAGE.glob("*.py"))
     write(path, dict(
         started=datetime.now().astimezone().isoformat(), pid=os.getpid(),
         argv=[sys.executable, "-m", "scpopflow", *sys.argv[1:]],

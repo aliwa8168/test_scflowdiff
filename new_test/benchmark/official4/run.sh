@@ -21,7 +21,7 @@ exec 9>output/setup/official4_gpu1.lock
 flock -n 9 || exit 70
 for name in "$@"; do
  case "$name" in
- MultiVI) key=multivi;; multiDGD) key=multidgd;; scPair) key=scpair;; scDiffusion-X) key=scdiffx;; *) exit 2;;
+ multiDGD) key=multidgd;; scPair|scMM|scPairing) key=scpair;; scDiffusion-X) key=scdiffx;; *) exit 2;;
  esac
  dest="output/$name/$area/$id"
  test "$(nvidia-smi -i 1 --query-gpu=uuid --format=csv,noheader)" = "$CUDA_VISIBLE_DEVICES"

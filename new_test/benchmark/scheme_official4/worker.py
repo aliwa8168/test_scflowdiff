@@ -2,68 +2,49 @@
 import argparse
 import random
 import time
-from aggregate import GroupPanel
-import subprocess
+from aggregate import Cohort
 import sys
 from pathlib import Path
 import numpy as np
 import torch
-from scipy import sparse
-from common import ROOT, TRAIN, MODES, ENVS, bundle, check, obj, sha
+from common import ROOT, TRAIN, MODES, ENVS, bundle, check, obj
 
 def load(name):
     ready = bundle(name)
     spec = obj(ready)
     sys.path.insert(0,str(ROOT/"model/benchmark/official4"))
-    from main import activate, GPU, PINS
+    from main import activate, GPU, PINS, SOURCE_DIGESTS
     import os
     check(os.environ["CUDA_VISIBLE_DEVICES"]==GPU and torch.cuda.device_count()==1,"Expected GPU1")
     check(spec["repo"]==PINS[name] and str(torch.__version__)==spec["torch"],"Version mismatch")
+    check(spec["source_sha"]==SOURCE_DIGESTS[name],"Changed quantitative source")
     tr = obj(TRAIN/"meta.json")
     return activate(name).load(ready.parent,tr["axes"]),tr
 
-def infer(net,tr,src,source,folder,paired,seed,name):
+def infer(net,tr,src,source,folder,paired,seed,name,ref=None):
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    meta = obj(source/"meta.json")
-    check(meta["states"] == tr["states"], "State order")
-    d,s = (np.load(source/(x+".npy")).astype(np.int64) for x in ("d","s"))
-    x = sparse.load_npz(source/(src+".npz")).tocsr()
-    i = MODES.index(src)
-    width = len(tr["axes"][MODES[1-i]])
-    check(x.shape == (len(d),len(tr["axes"][src])), "Wrong source")
-    ns = len(meta["states"])
-    nd = len(meta["donors"])
-    idx = d*ns+s
-    n = np.bincount(idx,minlength=nd*ns)
-    sums = np.zeros((len(n),width),np.float64)
-    grouped = GroupPanel(d,s,nd,ns,width,"cuda") if paired else None
-    batch = {"MultiVI":1024, "multiDGD":512, "scPair":512, "scDiffusion-X":2000}[name]
+    data = Cohort(source,src,tr)
+    x,depth = data.source()
     x = x.astype(np.float32,copy=False)
+    i = MODES.index(src)
+    sink = data.destination(paired,ref,"cuda" if torch.cuda.is_available() else "cpu")
+    batch = 2000 if name=="scDiffusion-X" else 512
     started = time.monotonic()
-    for start in range(0,len(d),batch):
+    for start in range(0,x.shape[0],batch):
         if start % (batch*32)==0:
-            print(name,src,"source rows",start,"of",len(d),flush=True)
-        sl = slice(start, min(start+batch, len(d)))
-        y = net(i,x[sl])
-        check(y.shape==(sl.stop-sl.start,width) and np.isfinite(y).all() and y.min()>=0,
-              f"Bad native values {name}/{src}/{start}")
-        if paired:
-            grouped[sl] = y
-        for group in np.unique(idx[sl]):
-            sums[group] += y[idx[sl]==group].sum(0,dtype=np.float64)
+            print(name,src,"source rows",start,"of",x.shape[0],flush=True)
+        sl = slice(start, min(start+batch, x.shape[0]))
+        sink[sl] = net(i,x[sl],depth[sl])
         if name=="scDiffusion-X":
             done = sl.stop
             elapsed = time.monotonic()-started
-            print(f"{name} {src} {done}/{len(d)} {elapsed:.1f}s {done/elapsed:.2f} cells/s",flush=True)
-    if paired:
-        np.save(folder/"relative.npy",grouped.result())
-    panel = sums / np.maximum(n[:,None],1)
-    panel[n==0] = np.nan
-    np.save(folder/"panel.npy",panel.reshape(nd,ns,width))
+            print(f"{name} {src} {done}/{x.shape[0]} {elapsed:.1f}s {done/elapsed:.2f} cells/s",flush=True)
+    sink.save(folder)
+
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser()
@@ -73,4 +54,10 @@ if __name__ == "__main__":
     model,info = load(args.name)
     if args.predict:
         src,cache,dest,flag,seed = args.predict
-        infer(model,info,src,Path(cache),Path(dest),bool(int(flag)),int(seed),args.name)
+        ref = None
+        if src=="atac":
+            import h5py
+            from scpopflow.utils import PACK
+            with h5py.File(PACK) as f:
+                ref = f["rna_reference_depth"][:]
+        infer(model,info,src,Path(cache),Path(dest),bool(int(flag)),int(seed),args.name,ref)

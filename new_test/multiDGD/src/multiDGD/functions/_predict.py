@@ -211,7 +211,7 @@ def learn_new_representations(
                         recon_loss_x = decoder.loss(
                             y[modality_translator[0]],
                             x,
-                            scale=lib.unsqueeze(1),
+                            scale=lib.reshape(-1, 1),
                             gene_id=feature_ids,
                             mod_id=modality_translator[0]
                         )

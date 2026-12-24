@@ -1,22 +1,19 @@
 """Unified Scheme 1 evaluator. Only entered from the explicitly gated command."""
 import os
-import sys
 import subprocess
 import gc
 import json
-from pathlib import Path
 import h5py
 import numpy as np
 import pandas as pd
 import torch
-from scipy.sparse import load_npz
-from common import (ROOT, HERE, POP, SOURCE, TRAIN, ENVS, MODELS, MODES, CASES, SEEDS,
+from common import (ARMS, METRICS, ROOT, HERE, POP, TRAIN, ENVS, MODELS, MODES, CASES, SEEDS,
                     DIRECTION, check, obj, sha, other, bundle, lock, ident)
 from scpopflow.utils import CACHE, WEIGHTS, PACK, PROJECT, verify_release
 from scpopflow.inference import Translator
 from scpopflow import prepare
-from evaluation import evaluate
-from aggregate import GroupPanel
+from evaluation.cohorts import inputs
+from aggregate import Cohort
 import metrics
 import clocks
 import retention
@@ -27,21 +24,13 @@ def write_tsv(frame,path):
 def cache_dir(case,src):
     return CACHE/"test78" if case=="test78" else CACHE/"only"/src
 
-def import_case(case,src,meta):
-    folder = cache_dir(case,src)
-    info = obj(folder/"meta.json")
-    expect = 78 if case=="test78" else (27 if src=="rna" else 7)
-    check(len(info["donors"])==expect and info["states"]==meta["states"],"Cohort")
-    d,s = [np.load(folder/f).astype(np.int64) for f in ("d.npy","s.npy")]
-    check(len(d)==len(s)==info["cells"],"Cohort rows")
-    if case=="test78":
-        check(len(d)==155233,"Unexpected Test78 cell count")
-    _,n = metrics.groups(d,s,expect,len(info["states"]))
-    check((n.sum(1)>0).all(),"No source for donor")
-    return folder,info,n,d,s
-
 def infer_case(out,name,case,src,rep,meta,translator,protocol):
-    cache,info,n,d,s = import_case(case,src,meta)
+    cache = cache_dir(case,src)
+    data = Cohort(cache,src,meta)
+    info,n = data.info,data.n
+    check(len(info["donors"])==ARMS[case,src],"Cohort size")
+    if case=="test78":
+        check(info["cells"]==155233,"Test78 cell count")
     m = other(src)
     paired = case=="test78"
     rel = f"{case}/rep{rep}/{m}"
@@ -54,18 +43,15 @@ def infer_case(out,name,case,src,rep,meta,translator,protocol):
             check(translator.db.states.tolist()==meta["states"] and
                   all(getattr(translator.db,k).tolist()==meta["axes"][k] for k in MODES),
                   "scPopFlow checkpoint feature order")
-            dest = GroupPanel(d,s,*n.shape,len(meta["axes"][m]),"cuda") if paired else None
-            sex = np.array([int(x["sex"]=="male") for x in info["donors"]])
-            panel,_ = translator.predict(src,load_npz(cache/(src+".npz")),np.load(cache/(src+"_depth.npy")),
-                                       d,s,sex,features=meta["axes"][src],destination=dest)
-            if paired:
-                np.save(folder/"relative.npy",dest.result())
-                del dest
-            np.save(folder/"panel.npy",panel)
+            dest = data.destination(paired,translator.db.ref,"cuda")
+            x,depth = data.source()
+            translator.predict(src,x,depth,data.d,data.s,data.sex,features=data.features,
+                               destination=dest,return_panel=False)
+            dest.save(folder)
         else:
             exe = ROOT/"envs"/("xage-"+ENVS[name])/"bin/python"
             clean = os.environ.copy()
-            clean.pop("PYTHONPATH",None)
+            clean["PYTHONPATH"] = str(PROJECT/"src")
             clean["LD_LIBRARY_PATH"]=str(exe.parent.parent/"lib")+":"+clean.get("LD_LIBRARY_PATH","")
             clean["WANDB_MODE"]="disabled"
             clean["WANDB_DISABLED"]="true"
@@ -82,9 +68,6 @@ def infer_case(out,name,case,src,rep,meta,translator,protocol):
         check(sha(folder/f)==h,"Changed prediction")
     return (info,n,folder/"panel.npy"),{rel+"/"+k:v for k,v in rec["files"].items()}
 
-DIST = ["mmd2","fd"]
-PROFILES = ["bulk_pcc","ct_pcc","donor_spearman"]
-
 def stats(frame,cols):
     check(np.isfinite(frame[cols].to_numpy()).all(),"Non-finite metrics")
     return {k:float(frame[k].mean()) for k in cols} | {
@@ -94,7 +77,7 @@ def translation(out,name,reps,panels,refs):
     trans = out/"translation"
     trans.mkdir(exist_ok=True)
     rows,summaries,files = [],[],[]
-    cols = DIST+PROFILES
+    cols = list(METRICS)
     for src in MODES:
         m = other(src)
         common = dict(model=name,direction=DIRECTION[src],target=m)
@@ -124,10 +107,10 @@ def validate(out,reps,files):
     def table(rel):
         return pd.read_csv(out/rel,sep="\t",dtype={"donor":str})
     tr = table("translation/summary.tsv")
-    check(set(tr.target)==set(MODES) and len(tr)==2 and np.isfinite(tr[DIST+PROFILES]).all().all(),
+    check(set(tr.target)==set(MODES) and len(tr)==2 and np.isfinite(tr[list(METRICS)]).all().all(),
           "Incomplete translation")
     individual = table("immune_age/individual.tsv")
-    check(len(individual)==190*reps and not individual.duplicated(clocks.KEYS+["replicate"]).any(),
+    check(len(individual)==sum(ARMS.values())*reps and not individual.duplicated(clocks.KEYS+["replicate"]).any(),
           "Invalid per-donor outputs")
     paired = individual[individual.cohort=="test78"]
     rna,atac = [paired[paired.source==s].set_index(["donor","sex","replicate"]).sort_index()
@@ -140,7 +123,7 @@ def validate(out,reps,files):
     a = table("immune_age/summary.tsv")
     check(len(a[a.sex=="all"])==4,"Missing age arms")
     for case,src in CASES:
-        n = 78 if case=="test78" else (27 if src=="rna" else 7)
+        n = ARMS[case,src]
         sub = individual[(individual.cohort==case)&(individual.source==src)]
         k = a[(a.cohort==case)&(a.source==src)&(a.sex=="all")]
         check(len(k)==1 and len(sub)==n*reps and sub.donor.nunique()==n,"Cohort count")
@@ -156,7 +139,7 @@ def validate(out,reps,files):
                 check(np.isfinite(sub[method]).all() and
                       np.isclose((sub[method]-sub.age).abs().mean(),reported),"Clock MAE mismatch")
 
-def run_model(name,run_id,meta,refs,pins,diffx_repeats=3):
+def run_model(name,run_id,meta,refs,pins,diffx_repeats=1,clock_set=None):
     reps = diffx_repeats if name=="scDiffusion-X" else 1
     out = ROOT/"output"/name/"scheme1"/run_id
     out.mkdir(parents=True,exist_ok=True)
@@ -172,6 +155,10 @@ def run_model(name,run_id,meta,refs,pins,diffx_repeats=3):
     final = out/"verified.json"
     if not final.exists():
         translator = Translator() if name==POP else None
+        if translator is not None:
+            with h5py.File(PACK) as f:
+                check(np.array_equal(translator.db.ref.astype("f"),f["rna_reference_depth"][:].astype("f")),
+                      "Training reference depths differ between clock readouts")
         panels,inventory = {},{}
         for rep in range(reps):
             for case,src in CASES:
@@ -193,7 +180,7 @@ def run_model(name,run_id,meta,refs,pins,diffx_repeats=3):
         check(record["predictions"]==sha(out/"predictions.json"),"Prediction lock")
         for k,h in record["files"].items():
             check(sha(out/k)==h,"Translation table changed")
-        clocks.score(out/"immune_age",meta,panels,reps,sha(frozen))
+        clocks.score(out/"immune_age",meta,panels,reps,sha(frozen),clock_set)
         files = {k:h for k,h in inventory.items() if k not in matrices}
         files.update(record["files"])
         for k in ["protocol.json","predictions.json","translation.lock.json",
@@ -218,10 +205,18 @@ def run_model(name,run_id,meta,refs,pins,diffx_repeats=3):
 def summarize(outputs,run_id):
     base = ROOT/"output/summary/scheme1"/run_id
     base.mkdir(parents=True,exist_ok=True)
+    ready = base/"sources.json"
+    if ready.exists():
+        previous = obj(ready)
+        check(all(previous.get(m)==sha(out/"verified.json") for m,out in outputs.items()),
+              "Existing summary uses different verified results")
+        if len(outputs) != len(MODELS):
+            return  # Do not truncate a completed comparison while resuming one model.
     for title in ["translation","immune_age"]:
         frames = []
         for name,out in outputs.items():
-            a = pd.read_csv(out/title/"summary.tsv",sep="\t")
+            a = pd.read_csv(out/title/"summary.tsv",sep="\t",float_precision="round_trip")
+            check("model" not in a or a.model.eq(name).all(), "Model label mismatch")
             frames.append(a.assign(model=name))
         dest = base/(title+".tsv")
         temp = dest.with_suffix(".pending")
@@ -241,7 +236,7 @@ def main(train_id,run_id,names,diffx_repeats):
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     prepare.main()
-    evaluate.inputs()
+    inputs()
     with h5py.File(PACK) as f:
         meta = json.loads(f.attrs["manifest"])
     tr = obj(TRAIN/"meta.json")
@@ -249,14 +244,19 @@ def main(train_id,run_id,names,diffx_repeats):
     check({x["id"] for x in meta["donors"] if x["split"]=="train"}==
           {x["id"] for x in tr["donors"]},"Different training subjects")
     refdir = CACHE/"scheme1"/run_id
+    # A separate evaluation ID must use the same frozen coordinates when available.
+    original = CACHE/"scheme1"/train_id
+    if run_id != train_id and not refdir.exists() and all((original/(m+".json")).is_file() for m in MODES):
+        refdir = original
     refs = {m:metrics.fit(m,refdir) for m in MODES}
     pins = dict(train_id=train_id,scpopflow=sha(PROJECT/"SERVER.sha256"),suite=sha(HERE/"SHA256SUMS"),
                 development=sha(CACHE/"development.json"),train=sha(TRAIN/"meta.json"),
                 reference={m:sha(refdir/(m+".npz")) for m in MODES},
                 inputs={case+src:sha(cache_dir(case,src)/"meta.json") for case,src in CASES})
+    clock_set = clocks.load_clocks(meta)
     outputs = {}
     for m in names:
-        outputs[m] = run_model(m,run_id,meta,refs,pins,diffx_repeats)
+        outputs[m] = run_model(m,run_id,meta,refs,pins,diffx_repeats,clock_set)
         if len(names)>1:
             summarize(outputs,run_id)
 
@@ -266,8 +266,8 @@ if __name__=="__main__":
     cli.add_argument("--start-evaluation",action="store_true",required=True)
     cli.add_argument("train_id",type=ident)
     cli.add_argument("run_id",type=ident)
-    cli.add_argument("model",choices=MODELS+["all","four"])
-    cli.add_argument("--diffx-repeats",type=int,choices=[1,3],default=3)
+    cli.add_argument("model",choices=MODELS+["all","baselines"])
+    cli.add_argument("--diffx-repeats",type=int,choices=[1,3],default=1)
     args = cli.parse_args()
-    names = {"all":MODELS, "four":MODELS[1:]}.get(args.model,[args.model])
+    names = {"all":MODELS, "baselines":MODELS[1:]}.get(args.model,[args.model])
     main(args.train_id,args.run_id,names,args.diffx_repeats)

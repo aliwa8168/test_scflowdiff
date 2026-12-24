@@ -79,34 +79,3 @@ def expire(root,files,proof):
     result['state']='complete'
     persist(result)
     return result
-
-def development(out):
-    out=Path(out).absolute()
-    ev=out/'evaluation'
-    audit=ev/'downstream/audit.json'
-    lock=ev/'evaluation.lock.json'
-    a=read(audit)
-    verify(lock,a['lock'])
-    evaluation=read(lock)
-    require(evaluation['eligibility']['Main']['passed'] and evaluation['split']==[284,32],
-            'Translation evaluation incomplete')
-    require({'success.tsv','clock.tsv','comparison.tsv','predictions.parquet'}<=set(a['files']),
-            'Missing downstream evaluation')
-    for name,h in a['files'].items():
-        verify(safe_path(audit.parent,name),h)
-    locked=evaluation['files']
-    def expected(name):
-        return locked[(out/name).relative_to(out.parents[1]).as_posix()]
-    for name in ['Main/locked.json','Main/best.pt','protocol.json','evaluation/comparison.tsv',
-                 'evaluation/distribution.tsv','evaluation/molecules.tsv','evaluation/tables.md']:
-        verify(out/name,expected(name))
-    model=read(out/'Main/locked.json')
-    require(model['passed'] and model['sha256']==expected('Main/best.pt') and
-            model['protocol_sha256']==expected('protocol.json'),'Model identity changed')
-    files={}
-    for mode in ('rna','atac'):
-        key=f'{mode}/rates.npy'
-        require(model['files'][key]==expected('Main/'+key),'Different rate lock')
-        files['Main/'+key]=model['files'][key]
-        verify(out/'Main'/mode/'panel.npy',model['files'][mode+'/panel.npy'])
-    return expire(out,files,dict(audit=digest(audit),evaluation=a['lock'],model=model['sha256']))

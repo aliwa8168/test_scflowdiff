@@ -214,10 +214,9 @@ class Output_Module_Raw(nn.Module):
           if self.feature_factor == True:
              self.feature_scalar = torch.nn.Parameter(torch.zeros(output_dim))  # for all the features
           # mean: mu >= 0
-          self.output_mean = nn.Sequential(nn.Linear(hidden_layer[-1]+output_batch_num, output_dim, bias=True),
-                                           nn.ReLU())
+          self.output_mean = nn.Sequential(nn.Linear(hidden_layer[-1]+output_batch_num, output_dim))
           self.transformation_function = nn.LeakyReLU()
-          self.scale_function = nn.Softmax(dim=-1)
+          self.scale_function = nn.Sigmoid()
           # dispersion: phi = 1/theta > 0
           if self.dispersion == "feature":            # all cells share the same set of dispersion parameters
              self.output_inverse_dispersion = torch.nn.Parameter(torch.randn(output_dim))
@@ -692,6 +691,10 @@ class scPair_object():
             # Apply weight initialization and move to device
             encoder.apply(init_weights).to(self.device)
             decoder.apply(init_weights).to(self.device)
+            if isinstance(decoder, Output_Module_Raw) and trainLib is not None:
+                with torch.no_grad():
+                    rate = (trainLabel.sum(0, dtype=torch.float64) + .5) / (trainLib.double().sum() + 1.)
+                    decoder.output_mean[0].bias.copy_(torch.logit(rate))
             # Set up optimizer and scheduler
             decay_param_encoder, nodecay_param_encoder, _, _ = add_weight_decay(encoder, output_layer=['output'])
             decay_param_decoder, nodecay_param_decoder, _, _ = add_weight_decay(decoder, output_layer=['output'])
@@ -762,23 +765,27 @@ class scPair_object():
                             else:
                                 train_net(x, y, None, encoder, decoder, optimizer, likelihood_type=self.modalities[output_modality], add_cov=False)
                     
-                    # Clear memory periodically
-                    if idx % 10 == 0:
-                        clear_gpu_memory()
+                # Reclaim unused cache once per epoch, outside the minibatch loop.
+                clear_gpu_memory()
                 # Evaluate the model
                 evaluating_mode(encoder, decoder)
                 with torch.no_grad():
-                    # Move validation data to device safely
-                    valData_safe = move_to_device_safe(valData, self.device)
-                    valLabel_safe = move_to_device_safe(valLabel, self.device)
-                    valLib_safe = move_to_device_safe(valLib, self.device) if valLib is not None else None
-                    valBatch_safe = move_to_device_safe(valBatch, self.device) if valBatch is not None else None
-                    
-                    val_total_loss = eval_net(valData_safe, valLabel_safe, valLib_safe, encoder, decoder, likelihood_type=self.modalities[output_modality], add_cov=self.cov is not None, input_batch=valBatch_safe, output_batch=valBatch_safe)
+                    # NB log_prob has several feature-sized intermediates. Preserve the
+                    # same per-cell mean without materializing these for all dev rows.
+                    losses = []
+                    for j in range(0, len(valData), 1024):
+                        sl = slice(j, j+1024)
+                        loss = eval_net(valData[sl], valLabel[sl],
+                            valLib[sl] if valLib is not None else None,
+                            encoder, decoder, likelihood_type=self.modalities[output_modality],
+                            add_cov=self.cov is not None,
+                            input_batch=valBatch[sl] if valBatch is not None else None,
+                            output_batch=valBatch[sl] if valBatch is not None else None)
+                        losses.append(loss * len(valData[sl]))
+                    val_total_loss = torch.stack(losses).sum() / len(valData)
+                    if not torch.isfinite(val_total_loss):
+                        raise FloatingPointError("Nonfinite validation likelihood")
                     pbar.set_postfix({"Epoch": epoch+1, "validation Loss": val_total_loss.item()})
-                    
-                    # Clear validation tensors from memory
-                    del valData_safe, valLabel_safe, valLib_safe, valBatch_safe
                 # Update the scheduler
                 if optimizer.param_groups[0]['lr'] > 1e-7 and self.weight_decay in ['ExponentialLR', 'StepLR', 'ReduceLROnPlateau']:
                     scheduler.step()

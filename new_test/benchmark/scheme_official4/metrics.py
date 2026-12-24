@@ -6,7 +6,7 @@ from scipy.stats import rankdata
 from common import TRAIN, check, sha, obj, lock
 from evaluation import translation as base
 import aggregate
-from aggregate import GroupPanel, groups
+from aggregate import observed
 
 def logged(a):
     return torch.log1p(1.e4*a)
@@ -56,12 +56,9 @@ def reference(gram,total,n,dim=50):
 
 def aggregate_truth(cache,m,d,s,nd,ns,width,device):
     truth = sparse.load_npz(cache/(m+".npz")).tocsr()
-    buf = GroupPanel(d,s,nd,ns,width,device)
-    check(truth.shape==buf.shape,"Truth shape")
-    for i in range(0,len(d),512):
-        sl = slice(i,i+512)
-        buf[sl] = truth[sl].toarray()
-    return buf.result(),buf.counts
+    check(truth.shape==(len(d),width),"Truth shape")
+    return observed(truth,d,s,nd,ns,device)
+
 
 def fit(m,dest,device="cuda"):
     # Only train284 donor-by-state means define the coordinates and kernel.
@@ -79,7 +76,7 @@ def fit(m,dest,device="cuda"):
             check(sha(TRAIN/f)==meta["files"][f],"Changed training matrix/index")
         d,s = [np.load(TRAIN/f) for f in ("d.npy","s.npy")]
         check(len(d)==len(s)==562648,"Train length")
-        truth,n = aggregate_truth(TRAIN,m,d,s,284,21,len(meta["axes"][m]),device)
+        truth,n = aggregate_truth(TRAIN,m,d,s,len(meta["donors"]),len(meta["states"]),len(meta["axes"][m]),device)
         a = logged(torch.as_tensor(truth[n>=20],device=device))
         mu,v,bw = reference(a.T@a,a.sum(0),len(a))
         np.savez(path,mu=mu.cpu().numpy(),v=v.cpu().numpy(),bw=bw)
@@ -93,16 +90,24 @@ def distribution(x,y,bw):
 
 def score(m,folder,cache,info,ref,pcs):
     device = ref["mu"].device
-    d,s = (np.load(cache/(k+".npy")).astype(int) for k in ("d","s"))
     pred = np.load(folder/"relative.npy")
-    truth,n = aggregate_truth(cache,m,d,s,len(info["donors"]),len(info["states"]),len(ref["mu"]),device)
+
+    def project(z,keep):
+        x = logged(torch.as_tensor(z[keep],device=device)).float()
+        return (x-ref["mu"])@ref["v"]
+
+    # Each target's frozen reference belongs to this evaluation process only.
+    key = (str(cache),m)
+    if ref.get("cohort") != key:
+        d,s = (np.load(cache/(k+".npy")) for k in ("d","s"))
+        truth,n = aggregate_truth(cache,m,d,s,len(info["donors"]),len(info["states"]),
+                                  len(ref["mu"]),device)
+        ref.update(cohort=key,observed=(truth,n),real_pcs=project(truth,n>=20))
+    truth,n = ref["observed"]
     check(pred.shape==truth.shape and np.isfinite(pred).all() and (pred>=0).all(),"Prediction shape or values")
     keep = n>=20
     donor,state = np.where(keep)
-    def project(z):
-        x = logged(torch.as_tensor(z[keep],device=device)).float()
-        return (x-ref["mu"])@ref["v"]
-    a,b = project(truth),project(pred)
+    a,b = ref["real_pcs"],project(pred,keep)
     check(bool(torch.isfinite(a).all() & torch.isfinite(b).all()),"Nonfinite PCA")
     np.savez_compressed(pcs,real=a.cpu().numpy(),pred=b.cpu().numpy(),
                         donor_index=donor,state_index=state,n=n[keep],states=np.asarray(info["states"]))

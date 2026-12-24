@@ -1,8 +1,8 @@
 """Joint UMAP per target from locked donor-by-state PCA scores, independent of evaluation."""
 import argparse
 import csv
-import hashlib
 import json
+import sys
 from pathlib import Path
 from importlib.metadata import version
 
@@ -16,8 +16,10 @@ import umap
 from scipy.sparse.csgraph import connected_components
 
 ROOT = Path(__file__).resolve().parents[3]
-ORDER = ["scPopFlow","MultiVI","JAMIE","multiDGD","scPair","scDAU","scDiffusion-X"]
-TITLES = {"atac":"RNA → ATAC", "rna":"ATAC → RNA"}
+sys.path.insert(0,str(ROOT/"model/benchmark/scheme_official4"))
+from common import MODELS as ORDER, DIRECTION, sha as digest, obj as read
+TITLES = {target:DIRECTION[src].replace("_to_"," \u2192 ")
+          for src,target in (("rna","atac"),("atac","rna"))}
 COLORS = {
  "CD4_Helper":"#1E65A5","CD4_Naïve":"#6DA8D8","CD4_Tcm":"#F28A21","CD4_Treg":"#E3B122",
  "CD8_CTL":"#228554","CD8_Naïve":"#8FC74B","CD8_Tem":"#D33F46","DC":"#FA949A",
@@ -25,13 +27,6 @@ COLORS = {
  "Plasma":"#D852AB","Prolif.T":"#F09DC8","Swit.Bm":"#737E89","Transit.NK":"#A6ABAC",
  "cMono":"#9B9805","immature_T":"#C7BB68","intMono":"#058C9B","pDC":"#70CED7","γδT2":"#49B295"
 }
-def digest(path):
-    with open(path,"rb") as f:
-        return hashlib.file_digest(f,"sha256").hexdigest()
-
-def read(path):
-    return json.loads(path.read_text())
-
 def load(run,models,m):
     anchor = None
     arrays,checks = [],{}
@@ -120,13 +115,14 @@ def main(run,count,init):
     dest = ROOT/"output/summary/scheme1"/run/("umap_"+str(count)+("_pca" if init=="pca" else ""))
     dest.mkdir(parents=True,exist_ok=True)
     config = dict(n_neighbors=30,n_components=2,min_dist=.35,metric="euclidean",random_state=42,
-                  n_jobs=1,init=init,compatibility_layout=True)
+                  n_jobs=1,init=init)
     coords,inputs,components = {},{},{}
     rows = []
+    previous = None
     for m in TITLES:
         anchor,X,inputs[m] = load(run,models,m)
         print(m,X.shape,"joint embedding",flush=True)
-        if coords:
+        if previous is not None:
             for k in ("states","state_index","donor_index","n"):
                 if not np.array_equal(previous[k],anchor[k]):
                     raise ValueError("Mismatched direction groups")

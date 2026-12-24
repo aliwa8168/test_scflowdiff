@@ -6,8 +6,7 @@ import numpy as np
 import pandas as pd
 import torch
 from scipy import sparse
-from common import other, CASES, sha
-import metrics
+from common import other, CASES, ARMS, sha
 import clocks
 import run
 
@@ -25,7 +24,7 @@ def test_exports(fake):
         weight = root/"mock.txt"
         weight.write_text("dummy")
         for case,src in CASES:
-            nd = 78 if case=="test78" else (27 if src=="rna" else 7)
+            nd = ARMS[case,src]
             donors = [dict(id=f"subject-{d:03d}",sex="male") for d in range(nd)]
             truth.extend((case,src,"male",d["id"],40.) for d in donors)
             fixtures[case,src] = (dict(donors=donors,states=states,cells=nd*40),np.full((nd,2),20))
@@ -60,7 +59,7 @@ def test_exports(fake):
         labels = pd.DataFrame(truth,columns=clocks.KEYS+["age"])
         with patch.multiple(run,ROOT=root,bundle=lambda _:weight,infer_case=infer,cache_dir=lambda *_:cache), \
              patch.multiple(clocks,load_clocks=lambda _:({},fake),predict_case=predict,labels=lambda _:labels):
-            args = ("scDiffusion-X","mock",meta,refs,{})
+            args = ("scDiffusion-X","mock",meta,refs,{},3)
             work = root/"output"/args[0]/"scheme1"/args[1]
             # An interrupted age stage must not clean or overwrite any registered predictions.
             with patch.object(clocks,"labels",side_effect=InterruptedError("synthetic stop")):
@@ -81,7 +80,7 @@ def test_exports(fake):
             assert not list(work.glob("test78/rep*/*/rates.npy"))
             assert len(list(work.glob("translation/*_pca.npz")))==6
             t = pd.read_csv(work/"translation/summary.tsv",sep="\t")
-            assert len(t)==2 and set(run.DIST+run.PROFILES)<=set(t) and "ilisi" not in t
+            assert len(t)==2 and set(run.METRICS)<=set(t) and len(run.METRICS)==5
             assert (t.groups==156).all() and (t.replicates==3).all()
             assert len(list(work.glob("*/rep*/*/panel.npy")))==12
             df = pd.read_csv(work/"immune_age/individual.tsv",sep="\t")

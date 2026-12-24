@@ -129,6 +129,8 @@ class omicsDataset(Dataset):
             self.correction_labels = self._init_correction_labels_numerical()
 
         # compute the scaling factors for each sample based on scaling type (later, when desnified)
+        columns = [m + "_depth" for m in self.modalities]
+        self.full_depth = torch.tensor(self.data.obs[columns].to_numpy(), dtype=torch.float32)
         self.library = None
 
     def __len__(self):
@@ -172,19 +174,10 @@ class omicsDataset(Dataset):
             return None
     
     def _get_library(self):
-        '''Create tensor of scaling factors of shape (n_samples,n_modalities)'''
-        if not self.sparse:
-            if self.modality_switch is not None:
-                library = torch.cat((torch.sum(self.data[:,:self.modality_switch], dim=-1).unsqueeze(1),torch.sum(self.data[:,self.modality_switch:], dim=-1).unsqueeze(1)),dim=1)
-            else:
-                library = torch.sum(self.data, dim=-1).unsqueeze(1)
-        else:
-            if self.modality_switch is not None:
-                library = torch.cat((torch.tensor(self.data[:,:self.modality_switch].sum(axis=-1).toarray()), torch.tensor(self.data[:,self.modality_switch:].sum(axis=-1).toarray())))
-            else:
-                library = torch.tensor(self.data.sum(axis=-1).toarray())
-        return library
-    
+        # Captured after the split and before data_to_tensor drops AnnData.obs.
+        assert self.full_depth.shape == (self.data.shape[0],len(self.modalities))
+        return self.full_depth
+
     def _get_modality_names(self):
         '''
         Get the types of modalities of the data.

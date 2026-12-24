@@ -11,10 +11,11 @@ export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=3 OMP_N
 export JAX_PLATFORMS=cpu NUMBA_NUM_THREADS=2 CUDA_DEVICE_ORDER=PCI_BUS_ID
 export XDG_CACHE_HOME="$root/.cache" NUMBA_CACHE_DIR="$root/.cache/numba" MPLCONFIGDIR="$root/.cache/mpl"
 export MPLBACKEND=Agg TMPDIR="$root/.cache/tmp" TORCH_HOME="$root/.cache/torch"
+unset SCPOPFLOW_DATASET SCPOPFLOW_RUN_NAME SCPOPFLOW_DECODER_RUN SCPOPFLOW_AGOP
 unset SCPOPFLOW_DATA_ROOT SCPOPFLOW_CLOCK_ROOT PYTHONOPTIMIZE PYTHONPATH
 mkdir -p "$TMPDIR"
 usage() {
-  printf '%s\n' 'Use check | train --start-training TRAIN_ID | evaluate --start-evaluation TRAIN_ID EVAL_ID MODEL_OR_four_OR_all [--diffx-repeats 1|3]'
+  printf '%s\n' 'Use check | train --start-training TRAIN_ID | evaluate --start-evaluation TRAIN_ID EVAL_ID MODEL_OR_baselines_OR_all [--diffx-repeats 1|3]'
   exit 64
 }
 ( cd "$suite"; sha256sum --quiet -c SHA256SUMS )
@@ -29,7 +30,7 @@ case "${1:-}" in
   evaluate)
     [[ ($# == 5 || ($# == 7 && $6 == --diffx-repeats && ($7 == 1 || $7 == 3))) && $2 == --start-evaluation ]] || usage
     [[ $4 =~ ^[a-zA-Z0-9_-]{1,64}$ ]] || usage
-    case "$5" in MultiVI|multiDGD|scPair|scDiffusion-X|scPopFlow|all|four) ;; *) usage;; esac;;
+    case "$5" in scMM|scPairing|multiDGD|scPair|scDiffusion-X|scPopFlow|all|baselines) ;; *) usage;; esac;;
   *) usage;;
 esac
 [[ $3 =~ ^[a-zA-Z0-9_-]{1,64}$ ]] || usage
@@ -44,7 +45,7 @@ if [[ ! -d "$work" ]]; then
     echo 'Train scPopFlow first.'; exit 66
   fi
   mkdir -p "$work"
-  cp -R "$src"/{src,evaluation,resources,tests,.gitignore,README.md,requirements.txt,pyproject.toml,data_root.txt,SERVER.sha256} "$work/"
+  cp -R "$src"/{src,resources,tests,docs,.gitignore,README.md,requirements.txt,pyproject.toml,data_root.txt,SERVER.sha256} "$work/"
 fi
 test "$(realpath "$work")" = "$work"
 cmp "$src/SERVER.sha256" "$work/SERVER.sha256"
@@ -52,13 +53,7 @@ cmp "$src/SERVER.sha256" "$work/SERVER.sha256"
 export PYTHONPATH="$work/src:$work"
 if [[ $1 == train ]]; then
   cd "$work"
-  # The P1 package CLI also invokes evaluation.evaluate for its "train" command.
-  # Call each training module directly, including the final scpopflow.train module.
-  for phase in prepare autoencoder flow train; do
-    printf 'Running scpopflow.%s\n' "$phase" | tee -a training.log
-    "$py" -Bu -m "scpopflow.$phase" 2>&1 | tee -a training.log
-  done
-  "$py" -Bu -m scpopflow verify
+  "$py" -Bu -m scpopflow train 2>&1 | tee -a training.log
 else
   "$py" -Bu "$suite/run.py" "${@:2}" 2>&1 | tee -a "$work/scheme1_$4.log"
 fi

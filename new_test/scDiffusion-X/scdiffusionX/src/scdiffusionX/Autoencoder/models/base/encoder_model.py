@@ -4,7 +4,7 @@ import torch.nn.functional as F
 import pytorch_lightning as pl
 
 from scvi.distributions import NegativeBinomial
-from torch.distributions import Poisson, Bernoulli
+from torch.distributions import Bernoulli
 from .utils import MLP
 
 
@@ -127,14 +127,22 @@ class EncoderModel(pl.LightningModule):
             X = {mod: batch["X"][mod].to(self.device) for mod in batch["X"]}
             size_factor = {}
             for mod in X:
-                size_factor_mod = X[mod].sum(1).unsqueeze(1).to(self.device)
+                size_factor_mod = batch["depth"][mod].to(self.device)
                 size_factor[mod] = size_factor_mod
 
-        # Conditioning covariate encodings
-        y = batch["y"][self.conditioning_covariate].to(self.device)
+        if self.covariate_specific_theta:
+            y = batch["y"][self.conditioning_covariate].to(self.device)
 
         # Make the encoding multimodal
         z = self.encode(batch)
+        if self.multimodal and not self.is_binarized:
+            log_mu = self.decode(z, size_factor, log_counts=True)
+            theta = self.theta[y] if self.covariate_specific_theta else self.theta
+            mu = {key: value.exp() for key,value in log_mu.items()}
+            nb = -NegativeBinomial(mu=mu["rna"], theta=theta.exp()).log_prob(X["rna"])
+            pois = F.poisson_nll_loss(log_mu["atac"], X["atac"], log_input=True,
+                                      full=True, reduction="none")
+            return nb.sum(1).mean() + pois.sum(1).mean(), mu
         mu_hat = self.decode(z, size_factor)
 
         # Compute the negative log-likelihood of the data under the model
@@ -154,10 +162,7 @@ class EncoderModel(pl.LightningModule):
                     else:
                         px = NegativeBinomial(mu=mu_hat[mod], theta=torch.exp(self.theta[y]))
                 elif mod == "atac":
-                    if not self.is_binarized:
-                        px = Poisson(rate=mu_hat[mod])
-                    else:
-                        px = Bernoulli(probs=mu_hat[mod])
+                    px = Bernoulli(probs=mu_hat[mod])
                 else:
                     raise NotImplementedError
                 loss -= px.log_prob(X[mod]).sum(1).mean()
@@ -166,61 +171,11 @@ class EncoderModel(pl.LightningModule):
 
 
     def _step(self, batch, dataset_type):
-        """
-        Executes a single step of training or validation.
-
-        Args:
-            batch (dict): Batch of input data.
-            dataset_type (str): Type of dataset, either 'train' or 'valid'.
-
-        Returns:
-            loss (tensor): Loss value for the step.
-
-        """
-        if not self.multimodal:
-            X = batch["X"].to(self.device)
-            size_factor = X.sum(1).unsqueeze(1).to(self.device)
-        else:
-            X = {mod: batch["X"][mod].to(self.device) for mod in batch["X"]}
-            size_factor = {}
-            for mod in X:
-                size_factor_mod = X[mod].sum(1).unsqueeze(1).to(self.device)
-                size_factor[mod] = size_factor_mod
-
-        # Conditioning covariate encodings
-        y = batch["y"][self.conditioning_covariate].to(self.device)
-
-        # Make the encoding multimodal
-        z = self.encode(batch)
-        mu_hat = self.decode(z, size_factor)
-
-        # Compute the negative log-likelihood of the data under the model
-        if not self.multimodal:
-            if not self.covariate_specific_theta:
-                px = NegativeBinomial(mu=mu_hat, theta=torch.exp(self.theta))
-            else:
-                px = NegativeBinomial(mu=mu_hat, theta=torch.exp(self.theta[y]))
-            loss = - px.log_prob(X).sum(1).mean()
-        else:
-            loss = 0
-            for mod in mu_hat:
-                if mod == "rna":
-                    # Negative Binomial log-likelihood
-                    if not self.covariate_specific_theta:
-                        px = NegativeBinomial(mu=mu_hat[mod], theta=torch.exp(self.theta))
-                    else:
-                        px = NegativeBinomial(mu=mu_hat[mod], theta=torch.exp(self.theta[y]))
-                elif mod == "atac":
-                    if not self.is_binarized:
-                        px = Poisson(rate=mu_hat[mod])
-                    else:
-                        px = Bernoulli(probs=mu_hat[mod])
-                    # X[mod] = (X[mod]>0).to(X[mod].dtype)
-                else:
-                    raise NotImplementedError
-                loss -= px.log_prob(X[mod]).sum(1).mean()
-
-        self.log(f'{dataset_type}/loss', loss, on_epoch=True, prog_bar=True)
+        loss, _ = self(batch)
+        if not torch.isfinite(loss):
+            raise FloatingPointError("Nonfinite AE loss")
+        n = len(batch["X"]["rna"]) if self.multimodal else len(batch["X"])
+        self.log(dataset_type+"/loss", loss, on_epoch=True, batch_size=n)
         return loss
 
     def training_step(self, batch, batch_idx):
@@ -290,7 +245,7 @@ class EncoderModel(pl.LightningModule):
                 z = self.encoder_joint(z_joint)     
             return z
 
-    def decode(self, x, size_factor):
+    def decode(self, x, size_factor, *, log_counts=False):
         """
         Decodes encoded data.
 
@@ -316,8 +271,8 @@ class EncoderModel(pl.LightningModule):
                     x_mod = self.decoder[mod](x)
 
                 if mod != "atac" or (mod == "atac" and not self.is_binarized):
-                    mu_hat_mod = F.softmax(x_mod, dim=1)  # for Poisson counts the parameterization is similar to RNA 
-                    mu_hat_mod = mu_hat_mod * size_factor[mod]
+                    log_mu = F.logsigmoid(x_mod.float()) + size_factor[mod].float().reshape(-1, 1).log()
+                    mu_hat_mod = log_mu if log_counts else log_mu.exp()
                 else:
                     mu_hat_mod = F.sigmoid(x_mod)
                 mu_hat[mod] = mu_hat_mod

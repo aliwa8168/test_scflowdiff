@@ -8,16 +8,14 @@ from types import SimpleNamespace
 from unittest.mock import call, patch
 
 import numpy as np
-import pandas as pd
 import torch
-from evaluation import immune_age, translation
 from scipy import sparse
 from scpopflow.data import Data, profile_scale, training_keys
 from scpopflow.statistics import _halves, group_profiles
 from scpopflow.models import EcoFlow, SharedQuantitativeAE
 from scpopflow.prepare import normalize_sex
 from scpopflow.train import validation_score
-from scpopflow.utils import AE_PLAN, MODEL, StepPlan
+from scpopflow.utils import AE_PLAN, StepPlan
 
 from scpopflow import __main__ as cli
 from scpopflow import train, utils
@@ -28,7 +26,7 @@ class TestRuns(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             base = root / "experiments/cima"
-            current = root / "experiments/cima_gshift_rep016"
+            current = root / "experiments/cima_example"
             self.assertEqual(utils.DEFAULTS["dataset"], "cima")
             self.assertEqual(utils.run_paths(root, "cima"), (base, base))
             (root / "experiments").mkdir()
@@ -53,7 +51,7 @@ class TestRuns(unittest.TestCase):
                 self.assertEqual(saved["config"], utils.DEFAULTS)
                 self.assertEqual(saved["config_sha256"], utils.digest(utils.CONFIG))
                 self.assertIn("flow.py", saved["source"])
-                cli.record_launch(["evaluation.evaluate"])
+                cli.record_launch(["scpopflow.train"])
                 self.assertEqual(utils.read(path), saved)
 
     def test_openproblem_and_run_names(self):
@@ -64,24 +62,9 @@ class TestRuns(unittest.TestCase):
             with self.assertRaises(ValueError):
                 utils.run_paths(root, "cima", invalid)
 
-    def test_default_matches_registered_experiment_a(self):
+    def test_default_bridge_settings(self):
         self.assertEqual(utils.DEFAULTS["gshift_dim"], 32)
         self.assertEqual(utils.DEFAULTS["agop"], "auto")
-        protocol = utils.PROJECT / "experiments/cima_gshift_rep016/runs/training/protocol.json"
-        if protocol.is_file():
-            spec = utils.read(protocol)
-            self.assertEqual(spec["rfm_context"], "gshift")
-            self.assertEqual(spec["coefficients"], utils.DEFAULTS["coefficients"])
-            self.assertTrue(spec["agop"])
-            self.assertEqual(spec["gshift_dim"], 32)
-
-    def test_resume_cleanup_does_not_restart_training(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            results = Path(tmp)
-            (results / "report.lock.json").touch()
-            self.assertEqual(cli.plan("run", results, False), ["evaluation.evaluate", "verify"])
-            utils.write(results / "rates_cleanup.json", {"state": "complete"})
-            self.assertEqual(cli.plan("run", results, False), ["verify"])
 
     def test_dry_run_has_no_side_effects(self):
         with (
@@ -204,6 +187,7 @@ class TestTraining(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as folder,
             patch.object(utils, "RESULTS", Path(folder)),
+            patch.object(cli, "record_launch"),
             patch.object(cli, "module") as run,
             patch("scpopflow.utils.verify_release") as verify,
             patch.object(sys, "argv", ["scpopflow", "run"]),
@@ -213,10 +197,11 @@ class TestTraining(unittest.TestCase):
             run.assert_not_called()
             verify.assert_called_once()
 
-    def test_training_includes_evaluation_after_lock(self):
+    def test_training_verifies_without_scoring(self):
         for entry in ([], ["run"], ["train"]):
             with (
                 self.subTest(entry=entry),
+                patch.object(cli, "record_launch"),
                 patch.object(cli, "module") as launch,
                 patch("scpopflow.utils.verify_release") as verify,
                 patch.object(utils, "RESULTS", Path("empty-fixture")),
@@ -227,33 +212,36 @@ class TestTraining(unittest.TestCase):
                 phases = [
                     call("scpopflow." + p) for p in ("prepare", "autoencoder", "flow", "train")
                 ]
-                self.assertEqual(launch.call_args_list, phases + [call("evaluation.evaluate")])
+                self.assertEqual(launch.call_args_list, phases)
                 verify.assert_called_once_with()
 
-    def test_training_failure_cannot_start_evaluation(self):
+    def test_training_failure_skips_verification(self):
         with (
+            patch.object(cli, "record_launch"),
             patch.object(
                 cli, "module", side_effect=[None, None, None, RuntimeError("failed")]
-            ) as launch,
+            ),
+            patch.object(utils, "verify_release") as verify,
             patch.object(utils, "RESULTS", Path("empty-fixture")),
             patch.object(utils, "REUSE_BACKBONE", False),
             patch.object(sys, "argv", ["scpopflow"]),
         ):
             with self.assertRaises(RuntimeError):
                 cli.main()
-            self.assertNotIn(call("evaluation.evaluate"), launch.call_args_list)
+            verify.assert_not_called()
 
     def test_decoder_only_skips_backbone_training(self):
         with (
             patch.dict("os.environ"),
             patch.object(utils, "REUSE_BACKBONE", True),
             patch.object(utils, "RESULTS", Path("empty-fixture")),
+            patch.object(cli, "record_launch"),
             patch.object(cli, "module") as launch,
             patch("scpopflow.utils.verify_release") as verify,
             patch.object(sys, "argv", ["scpopflow", "run", "--decoder-run", "repeat"]),
         ):
             cli.main()
-            self.assertEqual(launch.call_args_list, [call("scpopflow.train"), call("evaluation.evaluate")])
+            self.assertEqual(launch.call_args_list, [call("scpopflow.train")])
             verify.assert_called_once_with()
 
     def test_training_only_keys(self):
@@ -354,66 +342,3 @@ class TestTasks(unittest.TestCase):
         train = np.array([True, True, False])
         scale = profile_scale(raw, np.full((3, 1), 25), train)
         np.testing.assert_allclose(scale, [[np.sqrt(2)]])
-
-    def test_clock_coverage_uses_feature_names(self):
-        pred = pd.DataFrame({"Missing__ATAC__state_X": [1, 0]})
-        real = pd.DataFrame({"Missing__state_X": [1, 0]})
-        immune_age.check_missing_flags(pred, real, "atac")
-        real.loc[0, "Missing__state_X"] = 0
-        with self.assertRaises(AssertionError):
-            immune_age.check_missing_flags(pred, real, "atac")
-
-    def test_translation(self):
-        x = torch.randn(90, 5, generator=torch.Generator().manual_seed(123))
-        self.assertAlmostEqual(
-            translation.mmd(x, x, translation.bandwidth(x, x), block=32), 0, places=5
-        )
-        self.assertAlmostEqual(translation.frechet(x.numpy(), x.numpy()), 0, places=7)
-        med, _ = translation.ilisi(x.numpy(), (x + 0.01).numpy())
-        self.assertTrue(0 <= med <= 1)
-        n = np.array([[12, 20], [20, 50]])
-        a = np.arange(16.0).reshape(2, 2, 4)
-        b = a.copy()
-        b[0, 0] = np.nan
-        np.testing.assert_allclose(translation.profile_pcc(a, b, n), [1, 1])
-
-    def test_age(self):
-        x = pd.DataFrame(
-            {
-                "source": ["rna"] * 2,
-                "cohort": ["only"] * 2,
-                "sex": ["female", "male"],
-                "age": [20, 40],
-                "Unimodal": [20.0, 39.0],
-                "Median": [22.0, 45.0],
-                MODEL: [22.0, 36.0],
-            }
-        )
-        summary = immune_age.summarize(x)
-        self.assertNotIn("RealFusion", summary.method.tolist())
-        r = summary[(summary.method == MODEL) & (summary.sex == "all")].iloc[0]
-        self.assertAlmostEqual(r.mae, 3.0)
-        self.assertAlmostEqual(r.rmse, np.sqrt(10.0))
-        self.assertAlmostEqual(r.pearson_r, 1.0)
-        x["GeneratedTarget"] = [21., 41.]
-        x["RealTarget"] = [np.nan, np.nan]
-        external = immune_age.summarize(x)
-        self.assertNotIn("RealTarget", external.method.tolist())
-        x["cohort"] = "test78"
-        x["RealTarget"] = x["age"]
-        x["RealFusion"] = x["age"]
-        paired = immune_age.summarize(x)
-        maes = paired[paired.sex == "all"].set_index("method").mae
-        self.assertEqual(maes["GeneratedTarget"], 1.)
-        self.assertEqual(maes["RealTarget"], 0.)
-
-    def test_atac_rates_equal_cell_weight(self):
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            patch.object(translation, "IN", Path(tmp)),
-        ):
-            x = sparse.csr_matrix([[1, 0], [0, 1]])
-            sparse.save_npz(Path(tmp) / "atac.npz", x)
-            np.save(Path(tmp) / "atac_depth.npy", np.array([100, 1000]))
-            v = translation.raw_panel("atac", np.array([0, 0]), np.array([[2]]))
-            np.testing.assert_allclose(v[0, 0], np.log1p([5000, 500]))

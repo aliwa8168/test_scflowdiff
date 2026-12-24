@@ -13,23 +13,30 @@ from multiDGD import DGD
 from multiDGD.nn._decoder import Decoder
 from multiDGD.latent import GaussianMixture
 
-def dataset(matrices, axes, splits, mods):
+def dataset(matrices, axes, splits, mods, depths):
     index = [x for m in mods for x in axes[m]]
     var = pd.DataFrame(dict(modality=[m for m in mods for _ in axes[m]]),index=index)
     obs = pd.DataFrame({"train_val_test":splits},index=np.arange(len(splits)).astype(str))
+    for m,depth in zip(mods,depths):
+        obs[m+"_depth"] = depth
     return AnnData(sparse.hstack(matrices,format="csr"),obs=obs,var=var)
 
 def fit(train,val,axes,path,smoke):
     x = dataset([sparse.vstack([a,b],format="csr") for a,b in zip(train,val)],axes,
-                ["train"]*train[0].shape[0]+["validation"]*val[0].shape[0],MODS)
+                ["train"]*train[0].shape[0]+["validation"]*val[0].shape[0],MODS,[np.concatenate(pair) for pair in zip(train.depth,val.depth)])
     # Only use the number of annotated states, never donor-level labels as input.
     net = DGD(x,parameter_dictionary={"n_components":21},random_seed=42,
               save_dir=str(path)+"/",model_name="dgd")
     assert net.train_set.modalities == MODS and net.param_dict["sd_mean"]==.02
     assert net.train_set.n_sample==train[0].shape[0] and net.val_set.n_sample==val[0].shape[0]
+    with torch.no_grad():
+        for i,head in enumerate(net.decoder.out_modules):
+            head.fc[-1].bias.copy_(train.bias(i))
     w = next(net.decoder.parameters())
     before = w.detach().clone()
     net.train(n_epochs=1 if smoke else 500,stop_with="loss",stop_after=10,train_minimum=50)
+    for data,split in ((net.train_set,train),(net.val_set,val)):
+        np.testing.assert_array_equal(data.library.cpu().numpy(),np.column_stack(split.depth))
     assert not torch.equal(w,before) and all(torch.isfinite(t).all() for t in net.parameters())
     assert np.isfinite(net.history["reconstruction_loss"]).all()
     net.save()
@@ -68,11 +75,12 @@ class Predictor(DGD):
 
 def load(path,axes):
     net = Predictor(torch.load(path/"inference.pt",map_location="cpu",weights_only=True))
-    def predict(i,x):
-        source = dataset([x],axes,["test"]*x.shape[0],[MODS[i]])
+    def predict(i,x,source_depth):
+        source = dataset([x],axes,["test"]*x.shape[0],[MODS[i]],[source_depth])
         with torch.enable_grad():
             net.predict_new(testdata=source,n_epochs=20)
         assert net.test_modality_translator==[i]
+        np.testing.assert_array_equal(net.test_set.library.cpu().numpy(),source_depth[:,None])
         with torch.no_grad():
             return net.decoder(net.test_rep.z)[1-i].cpu().numpy()
     return predict

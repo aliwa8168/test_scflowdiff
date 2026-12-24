@@ -1,30 +1,14 @@
-"""Cross-check the committed five-model exports before writing the comparison."""
+"""Cross-check the committed six-model exports before writing the comparison."""
 import csv
-import hashlib
-import json
 import math
-from pathlib import Path
 from statistics import fmean
+from common import ARMS, DIRECTION as DIRECTIONS, MODELS, METRICS, sha, obj
 
-MODELS = ("scPopFlow", "MultiVI", "multiDGD", "scPair", "scDiffusion-X")
-DIRECTIONS = {"rna":"RNA_to_ATAC", "atac":"ATAC_to_RNA"}
-ARMS = {("test78","rna"):78, ("test78","atac"):78, ("only","rna"):27, ("only","atac"):7}
-METRICS = ("mmd2","fd","bulk_pcc","ct_pcc","donor_spearman")
 CLOCKS = ("real_source","pred_target","fusion","real_target","real_fusion")
 
 def check(ok,msg):
     if not ok:
         raise RuntimeError(msg)
-
-def sha(p):
-    h = hashlib.sha256()
-    with p.open("rb") as f:
-        for chunk in iter(lambda:f.read(4<<20),b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-def obj(p):
-    return json.loads(p.read_text())
 
 def rows(p):
     with p.open(encoding="utf-8-sig",newline="") as f:
@@ -50,6 +34,7 @@ def build(root,run):
     ag = index([r for r in rows(dest/"immune_age.tsv") if r["sex"]=="all"],
                ("model","cohort","source"),[(m,*k) for m in MODELS for k in ARMS])
     truth = {}
+    provenance = None
     for model in MODELS:
         out = root/"output"/model/"scheme1"/run
         check(sha(out/"verified.json")==sources[model],"Model verification digest differs")
@@ -60,8 +45,19 @@ def build(root,run):
         prot = obj(out/"protocol.json")
         check(prot["model"]==model and prot["train_id"]==run and prot["inference_seeds"]==[42],
               "Unexpected training ID or seed")
+        shared = {k:prot[k] for k in ("suite","reference","inputs","train","development","metric_scope")}
+        if provenance is None:
+            provenance = shared
+        check(shared==provenance, "Non-comparable references or input cohorts")
+        signed = index(rows(out/"translation/summary.tsv"),("direction",),
+                       [(d,) for d in DIRECTIONS.values()])
+        for direction in DIRECTIONS.values():
+            row = signed[direction,]
+            check(row["model"] == model and all(
+                close(row[k],tr[model,direction][k]) for k in (*METRICS,"groups","donor_states","replicates")),
+                "Translation summary differs from verified model "+model)
         individuals = rows(out/"immune_age/individual.tsv")
-        check(len(individuals)==190,"Expected 190 evaluations per model")
+        check(len(individuals)==sum(ARMS.values()),"Unexpected evaluations per model")
         for (case,src),n in ARMS.items():
             r = ag[model,case,src]
             check(int(r["n"])==n and int(r["replicates"])==1 and r["direction"]==DIRECTIONS[src],
@@ -84,7 +80,7 @@ def build(root,run):
             r = tr[model,direction]
             check(int(r["groups"])==1142 and int(r["donor_states"])==17 and int(r["replicates"])==1
                   and all(math.isfinite(float(r[k])) for k in METRICS),"Unexpected translation coverage")
-    lines = ["# CIMA 五模型对比", "", "批次 \x60"+run+"\x60。每个模型训练一次，每个方向推理一次。", "",
+    lines = ["# CIMA 六模型对比", "", "批次 \x60"+run+"\x60。每个模型训练一次，每个方向推理一次。", "",
              "## 78 人测试集翻译", "",
              "逐细胞在目标面板内归一化，按供体和细胞状态取均值，保留至少 20 个细胞的 1,142 组。"
              "距离使用真实训练集拟合的 50 维 PCA 和固定核带宽。供体相关性覆盖 17 个满足供体数要求的状态。",
@@ -99,7 +95,7 @@ def build(root,run):
         lines.append("")
     lines += ["## 冻结 XAge 时钟 MAE（岁，越低越好）","",
               "生成目标只进入对应单模态时钟。融合使用真实源模态和生成目标。外部队列没有实测目标。"
-              "四个基线直接聚合原生分值，scPopFlow 使用自身的时钟特征构建。输出单位会影响 MAE，因此它衡量整条流程对冻结时钟的适用性。",""]
+              "六个模型使用统一的全库分子率读出和冻结 XAge 时钟。",""]
     for (case,src),n in ARMS.items():
         lines += ["### "+("测试集" if case=="test78" else "外部队列")+f" {n} 人 · "+DIRECTIONS[src].replace("_to_"," → "),"",
                   "| 模型 | 真实源 | 生成目标 | 真实目标 | 融合 | 真实双模态 |","|---|---:|---:|---:|---:|---:|"]

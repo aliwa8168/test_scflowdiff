@@ -19,7 +19,7 @@ def fake_exports(base,run):
     for j,m in enumerate(MODELS):
         d = base/"output"/m/"scheme1"/run
         d.mkdir(parents=True)
-        (d/"protocol.json").write_text(json.dumps(dict(model=m,train_id=run,inference_seeds=[42])))
+        (d/"protocol.json").write_text(json.dumps(dict(model=m,train_id=run,inference_seeds=[42],suite="qa",reference={},inputs={},train="qa",development="qa",metric_scope="unsampled_donor_state")))
         ts = [dict(model=m,direction=v,groups=1142,donor_states=17,replicates=1,
                    **{k:0.5 for k in METRICS}) for v in DIRECTIONS.values()]
         people,summary = [],[]
@@ -89,8 +89,8 @@ def exercise(schedule,commands,build):
     for i,(m,argv) in enumerate(plan):
         check(Path(argv[1]).is_file(),"Missing launcher")
         check(argv[2:]==(["train","--start-training",run] if i==0 else ["train",run,m])
-              if i<5 else argv[2:4]==["evaluate","--start-evaluation"],"Wrong entry point")
-        print(f"SIMULATE {i+1}/6",m,shlex.join(argv))
+              if i<len(MODELS) else argv[2:4]==["evaluate","--start-evaluation"],"Wrong entry point")
+        print(f"SIMULATE {i+1}/{len(plan)}",m,shlex.join(argv))
     done = set()
     called = []
     def simulate(m,argv):
@@ -118,12 +118,26 @@ def exercise(schedule,commands,build):
         check("evaluate" not in called,"Evaluation invoked after failure")
         schedule(run,done.__contains__,simulate,phase)
         check(called==order,"Resume retrained completed stages")
-    print("All five missing-checkpoint and recovery scenarios passed")
+    print("All six missing-checkpoint and recovery scenarios passed")
     with TemporaryDirectory(dir=Path(__file__).resolve().parents[3]/".cache/tmp") as temp:
         base = Path(temp)
         dest,ages = fake_exports(base,run)
         build(base,run)
         check((dest/"report.md").read_text().count("| scPopFlow |")==6,"Missing comparison tables")
+        from report import rows
+        path = dest/"translation.tsv"
+        translation = rows(path)
+        original = translation[0]["fd"]
+        translation[0]["fd"] = "314.159"
+        table(path,translation)
+        try:
+            build(base,run)
+        except RuntimeError as e:
+            check("Translation summary differs" in str(e),"Unexpected translation failure")
+        else:
+            raise RuntimeError("Corrupted translation summary accepted")
+        translation[0]["fd"] = original
+        table(path,translation)
         ages[0]["mae_pred_target"] = 42
         table(dest/"immune_age.tsv",ages)
         try:
@@ -132,5 +146,5 @@ def exercise(schedule,commands,build):
             check("MAE mismatch" in str(e),"Unexpected report failure")
         else:
             raise RuntimeError("Corrupted age summary accepted")
-        print("Mock outputs: 10 translation rows, 20 pooled age rows, 950 donor-direction records.")
-        print("Report generation, shared controls and rejection of corrupted MAE passed.")
+        print("Mock outputs: 12 translation rows, 24 pooled age rows, 1140 donor-direction records.")
+        print("Report generation, shared controls and rejection of corrupted FD and MAE passed.")
