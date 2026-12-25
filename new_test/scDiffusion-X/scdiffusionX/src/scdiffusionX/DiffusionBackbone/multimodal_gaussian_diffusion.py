@@ -4,6 +4,7 @@ Multi-modal guassian have been added, as well as zero-shot conditional generatio
 """
 
 import enum
+from functools import lru_cache
 import math
 import numpy as np
 import torch as th
@@ -566,7 +567,7 @@ class GaussianDiffusion:
                 cond= cond_fn
             
 
-            t = th.tensor([i] * shape["video"][0], device=device)
+            t = th.full((shape["video"][0],), i, dtype=th.long, device=device)
                 
             with th.no_grad():
                 out = self.p_sample(
@@ -697,7 +698,7 @@ class GaussianDiffusion:
             if cond_fn is not None: 
                 cond = cond_fn
 
-            t = th.tensor([i] * shape["video"][0], device=device)
+            t = th.full((shape["video"][0],), i, dtype=th.long, device=device)
            
             if video_condition is not None:
                 x["video"] = self.q_sample(video_condition, t, noise = noise["video"])
@@ -779,7 +780,7 @@ class GaussianDiffusion:
             if cond_fn is not None: 
                 cond = cond_fn
 
-            t = th.tensor([i] * shape["video"][0], device = device)
+            t = th.full((shape["video"][0],), i, dtype=th.long, device=device)
             # first get unconditional generation results
             
             if video_condition is not None:
@@ -1029,7 +1030,7 @@ class GaussianDiffusion:
             indices = tqdm(indices)
 
         for i in indices:
-            t = th.tensor([i] * shape["video"][0], device=device)
+            t = th.full((shape["video"][0],), i, dtype=th.long, device=device)
             cond=None
             timestep = self.timestep_map[i]
             if cond_fn is not None:
@@ -1299,6 +1300,12 @@ class GaussianDiffusion:
         }
 
 
+@lru_cache(maxsize=48)
+def _schedule_table(raw, dtype, device):
+    # Tables are tiny. Key by content, including arrays built during sampling.
+    return th.from_numpy(np.frombuffer(raw, dtype=dtype).copy()).to(device).float()
+
+
 def _extract_into_tensor(arr, timesteps, broadcast_shape):
     """
     Extract values from a 1-D numpy array for a batch of indices.
@@ -1310,7 +1317,8 @@ def _extract_into_tensor(arr, timesteps, broadcast_shape):
     :return: a tensor of shape [batch_size, 1, ...] where the shape has K dims.
     """
    
-    res = th.from_numpy(arr).to(device=timesteps.device)[timesteps].float()
+    table = _schedule_table(arr.tobytes(), arr.dtype, timesteps.device)
+    res = table[timesteps]
     while len(res.shape) < len(broadcast_shape):
         res = res[..., None]
     return res.expand(broadcast_shape)

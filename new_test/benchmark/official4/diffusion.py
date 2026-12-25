@@ -187,9 +187,8 @@ def load(path,axes):
     net,diff = new_backbone()
     best = torch.load(path/"backbone/best.pt",map_location="cpu",weights_only=True)
     net.load_state_dict(best["model"],strict=True)
-    # The upstream checkpoint backward differentiates its inputs AND parameters.
-    # Match multimodal_translation.py: eval(), no optimizer, do not disable autograd.
-    net.eval()
+    # Freeze parameters only. Conditional guidance still differentiates the target latent.
+    net.eval().requires_grad_(False)
     @torch.no_grad()
     def predict(i,x,source_depth):
         v = torch.from_numpy(x.toarray()).float().cuda()

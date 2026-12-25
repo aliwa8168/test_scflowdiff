@@ -30,7 +30,7 @@ case "${1:-}" in
   evaluate)
     [[ ($# == 5 || ($# == 7 && $6 == --diffx-repeats && ($7 == 1 || $7 == 3))) && $2 == --start-evaluation ]] || usage
     [[ $4 =~ ^[a-zA-Z0-9_-]{1,64}$ ]] || usage
-    case "$5" in scMM|scPairing|multiDGD|scPair|scDiffusion-X|scPopFlow|all|baselines) ;; *) usage;; esac;;
+    case "$5" in scPairing|multiDGD|scPair|scDiffusion-X|scPopFlow|all|baselines) ;; *) usage;; esac;;
   *) usage;;
 esac
 [[ $3 =~ ^[a-zA-Z0-9_-]{1,64}$ ]] || usage

@@ -52,7 +52,8 @@ def train_dgd(
     stop_len,
     train_minimum,
     save_dir='./',
-    developer_mode=False
+    developer_mode=False,
+    decoder_l1=1.0,
     ):
 
     '''main train function'''
@@ -85,6 +86,9 @@ def train_dgd(
     if not os.path.exists(save_dir):
         os.makedirs(save_dir)
     
+    if not np.isfinite(decoder_l1) or decoder_l1 < 0:
+        raise ValueError('decoder_l1 must be finite and non-negative')
+
     # initialize optimizers
     decoder_optimizer = torch.optim.Adam(decoder.parameters(), lr=learning_rates[0], weight_decay=wd,betas=(adam_betas[0],adam_betas[1]))
     rep_optimizer = torch.optim.Adam(representation.parameters(), lr=learning_rates[1], weight_decay=wd,betas=(adam_betas[0],adam_betas[1]))
@@ -243,7 +247,8 @@ def train_dgd(
                 correction_error += correction_gmm(z_correction,supervision_idx).sum()
             loss = recon_loss_x.clone() + gmm_error.clone() + correction_error.clone()
             # include l1 regularization
-            loss += get_l_regularization(mod=decoder, reg_type='l1')
+            if decoder_l1:
+                loss += decoder_l1 * get_l_regularization(mod=decoder, reg_type='l1')
 
             # backward pass
             loss.backward()

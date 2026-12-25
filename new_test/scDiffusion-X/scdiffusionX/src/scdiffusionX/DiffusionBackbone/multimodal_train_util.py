@@ -16,7 +16,6 @@ from torch.optim.lr_scheduler import ExponentialLR
 from einops import rearrange, repeat
 from . import dist_util, logger
 from .fp16_util import MixedPrecisionTrainer
-from .nn import update_ema
 from .resample import LossAwareSampler, UniformSampler
 from .multimodal_dpm_solver_plus import DPM_Solver
 from .common import save_one_video
@@ -126,8 +125,7 @@ class TrainLoop:
         self.output_model_stastics()
 
         
-        print("******DDP sync model...")
-        if th.cuda.is_available():
+        if th.cuda.is_available() and dist.get_world_size() > 1:
             self.use_ddp = True   
             self.ddp_model = DDP(
                 self.model,
@@ -321,7 +319,9 @@ class TrainLoop:
 
     def _update_ema(self):
         for rate, params in zip(self.ema_rate, self.ema_params):
-            update_ema(params, self.mp_trainer.master_params, rate=rate)
+            with th.no_grad():
+                th._foreach_mul_(params, rate)
+                th._foreach_add_(params, self.mp_trainer.master_params, alpha=1 - rate)
 
     def _anneal_lr(self):
         if not self.lr_anneal_steps:
@@ -408,10 +408,12 @@ def find_ema_checkpoint(main_checkpoint, step, rate):
 
 
 def log_loss_dict(diffusion, ts, losses):
-    for key, values in losses.items():
-        logger.logkv_mean(key, values.mean().item())
-        # Log the quantiles (four quartiles, in particular).
-        
-        for sub_t, sub_loss in zip(ts.cpu().numpy(), values.detach().cpu().numpy()):
-            quartile = int(4 * sub_t / diffusion.num_timesteps)
+    # Move values and timestep bins in a single transaction for all losses.
+    keys = tuple(losses)
+    scores = th.stack([losses[k].detach() for k in keys])
+    rows = th.cat((ts[None].to(scores.dtype), scores)).cpu().numpy()
+    bins = (rows[0] * 4 / diffusion.num_timesteps).astype(np.int64)
+    for key, values in zip(keys, rows[1:]):
+        logger.logkv_mean(key, float(values.mean()))
+        for quartile, sub_loss in zip(bins, values):
             logger.logkv_mean(f"{key}_q{quartile}", sub_loss)

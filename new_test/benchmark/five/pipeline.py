@@ -175,7 +175,7 @@ def launch(run,resume):
     try:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError:
-        raise SystemExit("A six-model batch is running. Use --status.")
+        raise SystemExit("A five-model batch is running. Use --status.")
     folder = BATCH/run
     check(folder.resolve()==folder,"Redirected batch path")
     if resume:
@@ -216,7 +216,7 @@ def cli():
     if args.status:
         if run=="latest":
             if not (BATCH/"latest.json").exists():
-                print("No six-model batch launched.")
+                print("No five-model batch launched.")
                 return
             run = obj(BATCH/"latest.json")["batch"]
         print((BATCH/run/"status.json").read_text())

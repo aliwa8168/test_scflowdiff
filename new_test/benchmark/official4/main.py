@@ -19,12 +19,11 @@ from diffusion_schedule import Stage
 HERE = Path(__file__).resolve().parent
 BASE = HERE.parents[2]
 GPU = "GPU-a03c9722-3bc7-c1ed-1d99-b492d649caf7"
-NAMES = {"multiDGD":"dgd", "scPair":"pair", "scDiffusion-X":"diffusion", "scMM":"models.mmvae_rna_atac", "scPairing":"scPairing.scPairing"}
-SOURCE_DIGESTS = {'multiDGD': 'd79d2ca5ec8436f90ca2cd64b427fddd352f3dd2bb476de7fa263d497a588ae1', 'scPair': 'adcf9f9200dfe65e27ec746aa5e14a7d463f3d5280ccb8f1ac0a8ce5ab77a0b0', 'scDiffusion-X': '4bac7c85478720c4b45510e0300a121f0b198b647cea29b5daac64d81648c007', 'scMM': 'afb44778375e4cd5ce4545f5c5647a75a1053061fc903546d3a0199d3a7d6f4a', 'scPairing': 'b0a86e001ddfe11639fd85b3138e95687629fa1ce508de4cb53c791d9fc6817f'}
+NAMES = {"multiDGD":"dgd", "scPair":"pair", "scDiffusion-X":"diffusion", "scPairing":"scPairing.scPairing"}
+SOURCE_DIGESTS = {'multiDGD': '1d500fb75e9836beb253c08be13d535765242926091cb34266251f0a0883bd7f', 'scPair': 'adcf9f9200dfe65e27ec746aa5e14a7d463f3d5280ccb8f1ac0a8ce5ab77a0b0', 'scDiffusion-X': '7cd0bf61b7061c6ccfdac16bd47d0b76c671182ed938266c3ed6fb15f39b242c', 'scPairing': 'b0a86e001ddfe11639fd85b3138e95687629fa1ce508de4cb53c791d9fc6817f'}
 MODS = ["rna", "atac"]
 DIMS = [2283, 8979]
-PINS = {"scMM":"c5c8579dd088883a31f220170c39393084ff4c03",
-        "scPairing":"65b73be8577d2fd8ea94f4413fe2b05aaec55fe6",
+PINS = {"scPairing":"65b73be8577d2fd8ea94f4413fe2b05aaec55fe6",
         "multiDGD":"3887a98506769553a0eb347ae6a081cce0b451e7",
         "scPair":"c585949ca8ea1314f5e68b260e3d9c5b2dabe61c",
         "scDiffusion-X":"d60d928b635ab7a52ace030a641efd02137c193f"}
@@ -107,7 +106,7 @@ def activate(name):
     assert rev == PINS[name], rev
     diff = subprocess.check_output(["git","-C",repo,"diff","--no-ext-diff","--binary","HEAD","--"])
     assert hashlib.sha256(diff).hexdigest() == SOURCE_DIGESTS[name], name
-    if name in ("scMM","scPairing"):
+    if name=="scPairing":
         sys.path.insert(0,str(repo/"src"))
     return importlib.import_module(NAMES[name])
 
@@ -201,4 +200,6 @@ def main(mode, name, run):
 
 
 if __name__=="__main__":
+    # Reuse this module for adapter imports when invoked as a script.
+    sys.modules["main"] = sys.modules[__name__]
     main(*sys.argv[1:])

@@ -948,6 +948,7 @@ class CrossAttentionBlock_cell(nn.Module):
         super().__init__()
         self.channels = channels
         self.feature_dim = 64
+        self.attention_scale = math.sqrt(self.feature_dim)
         self.id = id
         self.time_step = 0
         self.specific_type=specific_type
@@ -990,9 +991,20 @@ class CrossAttentionBlock_cell(nn.Module):
         # self.atac_norm = nn.LayerNorm(channels)
 
 
+    def _frozen_attention(self, x, y, q, k, v, out):
+        # All four projections are bias-free and each input token is scalar.
+        # QK^T = (wq . wk) xy^T and out(A V) = (wv . wo) A y.
+        # Leave the latent gradient and the actual attention maps intact.
+        score = th.dot(q.weight.flatten(), k.weight.flatten()) / self.attention_scale
+        value = th.dot(v.weight.flatten(), out.weight.flatten())
+        weights = F.softmax((x * score) * y.transpose(1, 2), dim=-1)
+        return x + th.bmm(weights, y) * value, weights
+
     def forward(self, video, audio): 
         
-        return checkpoint(self._forward, (video, audio), self.parameters(), True)
+        # Guidance only differentiates the sampled latent. Avoid replaying this
+        # block and computing parameter gradients for every sampling step.
+        return checkpoint(self._forward, (video, audio), self.parameters(), self.training)
         
 
     def _forward(self, video, audio): 
@@ -1005,6 +1017,13 @@ class CrossAttentionBlock_cell(nn.Module):
         video = video.transpose(-1,-2)
         audio = audio.transpose(-1,-2)
 
+        if not self.training and not self.q_rna.weight.requires_grad:
+            rna, ra = self._frozen_attention(
+                video, audio, self.q_rna, self.k_atac, self.v_atac, self.trans_rna)
+            atac, ar = self._frozen_attention(
+                audio, video, self.q_atac, self.k_rna, self.v_rna, self.trans_atac)
+            return rna.transpose(1, 2), atac.transpose(1, 2), video_old1, audio_old1, ra, ar
+
         q_rna = self.q_rna(video)
         k_rna = self.k_rna(video)
         v_rna = self.v_rna(video)
@@ -1013,9 +1032,9 @@ class CrossAttentionBlock_cell(nn.Module):
         k_atac = self.k_atac(audio)
         v_atac = self.v_atac(audio)
 
-        att_rna_atac = F.softmax(th.matmul(q_rna, k_atac.transpose(-1,-2))/th.tensor(self.feature_dim).sqrt().to(device=q_rna.device),dim=-1)
+        att_rna_atac = F.softmax(th.matmul(q_rna, k_atac.transpose(-1,-2))/self.attention_scale,dim=-1)
         rna_new = th.matmul(att_rna_atac,v_atac)     # RNA borrow information from ATAC
-        att_atac_rna = F.softmax(th.matmul(q_atac, k_rna.transpose(-1,-2))/th.tensor(self.feature_dim).sqrt().to(device=q_atac.device),dim=-1)
+        att_atac_rna = F.softmax(th.matmul(q_atac, k_rna.transpose(-1,-2))/self.attention_scale,dim=-1)
         atac_new = th.matmul(att_atac_rna,v_rna)     # ATAC borrow information from RNA
         # video_old1 = k_rna
         # audio_old1 = k_atac

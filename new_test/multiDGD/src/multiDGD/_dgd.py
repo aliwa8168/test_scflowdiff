@@ -183,7 +183,7 @@ class DGD(nn.Module):
         '''initialize the parameter dictionary from default and update with optional input'''
         # init parameter dictionary based on defaults
         # Opening JSON file
-        out_dict = default_parameters
+        out_dict = default_parameters.copy()
         #"""
         if "sd_mean" not in out_dict.keys():
             out_dict['sd_mean'] = 0.2 * round((out_dict['softball_scale'])/(out_dict['n_components']),2)
@@ -362,6 +362,7 @@ class DGD(nn.Module):
             learning_rates=self.param_dict['learning_rates'],
             adam_betas=self.param_dict['betas'],wd=self.param_dict['weight_decay'],
             stop_method=stop_with,stop_len=stop_after,train_minimum=train_minimum,
+            decoder_l1=self.param_dict.get("decoder_l1", 1.0),
             save_dir=self._save_dir,
             developer_mode=developer_mode
             )
@@ -560,16 +561,12 @@ class DGD(nn.Module):
             self.test_set.data_to_tensor()
             if not hasattr(self, "test_set"):
                 raise ValueError("No data was provided.")
-        if self.test_set.sparse:
-            test_loader = torch.utils.data.DataLoader(
-                self.test_set, batch_size=8,
-                shuffle=True, num_workers=0, collate_fn=collate_sparse_batches
-                )
-        else:
-            test_loader = torch.utils.data.DataLoader(
-            self.test_set, batch_size=8,
-            shuffle=True, num_workers=0
-            )
+        # predict_new accumulates gradients over the whole test set before
+        # each latent update. Use the full evaluation chunk for both formats.
+        test_loader = torch.utils.data.DataLoader(
+            self.test_set, batch_size=512, shuffle=True, num_workers=0,
+            collate_fn=collate_sparse_batches if self.test_set.sparse else None,
+        )
         usable_features = None
         if external:
             usable_features = self.test_set.usable_features

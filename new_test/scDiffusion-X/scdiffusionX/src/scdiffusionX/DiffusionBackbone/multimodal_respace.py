@@ -113,7 +113,10 @@ class SpacedDiffusion(GaussianDiffusion):
         return super().condition_score(self._wrap_model(cond_fn), *args, **kwargs)
 
     def _wrap_model(self, model):
-        if isinstance(model, _WrappedModel):
+        # With the full 1,000-step schedule the timestep map is identity.
+        if isinstance(model, _WrappedModel) or (
+            not self.rescale_timesteps and self.num_timesteps == self.original_num_steps
+        ):
             return model
         return _WrappedModel(
             model, self.timestep_map, self.rescale_timesteps, self.original_num_steps

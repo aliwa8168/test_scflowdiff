@@ -11,7 +11,7 @@ POP = "scPopFlow"
 SOURCE = ROOT / "model" / POP
 TRAIN = ROOT / "data/train284"
 ENVS = {"multiDGD":"multidgd", "scPair":"scpair", "scDiffusion-X":"scdiffx",
-        "scMM":"scpair", "scPairing":"scpair"}
+        "scPairing":"scpair"}
 MODELS = [POP, *ENVS]
 MODES = ("rna", "atac")
 ARMS = {("test78","rna"):78, ("test78","atac"):78, ("only","rna"):27, ("only","atac"):7}

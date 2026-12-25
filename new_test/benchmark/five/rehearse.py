@@ -118,12 +118,12 @@ def exercise(schedule,commands,build):
         check("evaluate" not in called,"Evaluation invoked after failure")
         schedule(run,done.__contains__,simulate,phase)
         check(called==order,"Resume retrained completed stages")
-    print("All six missing-checkpoint and recovery scenarios passed")
+    print(f"All {len(MODELS)} missing-checkpoint and recovery scenarios passed")
     with TemporaryDirectory(dir=Path(__file__).resolve().parents[3]/".cache/tmp") as temp:
         base = Path(temp)
         dest,ages = fake_exports(base,run)
         build(base,run)
-        check((dest/"report.md").read_text().count("| scPopFlow |")==6,"Missing comparison tables")
+        check((dest/"report.md").read_text().count("| scPopFlow |")==len(DIRECTIONS)+len(ARMS),"Missing comparison tables")
         from report import rows
         path = dest/"translation.tsv"
         translation = rows(path)
@@ -146,5 +146,6 @@ def exercise(schedule,commands,build):
             check("MAE mismatch" in str(e),"Unexpected report failure")
         else:
             raise RuntimeError("Corrupted age summary accepted")
-        print("Mock outputs: 12 translation rows, 24 pooled age rows, 1140 donor-direction records.")
+        print(f"Mock outputs: {len(translation)} translation rows, {len(ages)} pooled age rows, "
+              f"{sum(ARMS.values())*len(MODELS)} donor-direction records.")
         print("Report generation, shared controls and rejection of corrupted FD and MAE passed.")

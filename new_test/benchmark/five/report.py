@@ -1,4 +1,4 @@
-"""Cross-check the committed six-model exports before writing the comparison."""
+"""Cross-check the committed five-model exports before writing the comparison."""
 import csv
 import math
 from statistics import fmean
@@ -80,7 +80,7 @@ def build(root,run):
             r = tr[model,direction]
             check(int(r["groups"])==1142 and int(r["donor_states"])==17 and int(r["replicates"])==1
                   and all(math.isfinite(float(r[k])) for k in METRICS),"Unexpected translation coverage")
-    lines = ["# CIMA 六模型对比", "", "批次 \x60"+run+"\x60。每个模型训练一次，每个方向推理一次。", "",
+    lines = ["# CIMA 五模型对比", "", "批次 \x60"+run+"\x60。每个模型训练一次，每个方向推理一次。", "",
              "## 78 人测试集翻译", "",
              "逐细胞在目标面板内归一化，按供体和细胞状态取均值，保留至少 20 个细胞的 1,142 组。"
              "距离使用真实训练集拟合的 50 维 PCA 和固定核带宽。供体相关性覆盖 17 个满足供体数要求的状态。",
@@ -95,7 +95,7 @@ def build(root,run):
         lines.append("")
     lines += ["## 冻结 XAge 时钟 MAE（岁，越低越好）","",
               "生成目标只进入对应单模态时钟。融合使用真实源模态和生成目标。外部队列没有实测目标。"
-              "六个模型使用统一的全库分子率读出和冻结 XAge 时钟。",""]
+              "五个模型使用统一的全库分子率读出和冻结 XAge 时钟。",""]
     for (case,src),n in ARMS.items():
         lines += ["### "+("测试集" if case=="test78" else "外部队列")+f" {n} 人 · "+DIRECTIONS[src].replace("_to_"," → "),"",
                   "| 模型 | 真实源 | 生成目标 | 真实目标 | 融合 | 真实双模态 |","|---|---:|---:|---:|---:|---:|"]

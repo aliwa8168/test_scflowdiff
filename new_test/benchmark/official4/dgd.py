@@ -21,17 +21,55 @@ def dataset(matrices, axes, splits, mods, depths):
         obs[m+"_depth"] = depth
     return AnnData(sparse.hstack(matrices,format="csr"),obs=obs,var=var)
 
+# Only the quantitative DGD entry changes upstream defaults.
+RATE_INIT = "empirical"
+DGD_PARAMS = {"n_components":21, "sd_mean":0.2, "decoder_l1":0.001}
+TRAIN_Z_SD = 0.05
+
+@torch.no_grad()
+def initialize_rates(decoder, train, mode):
+    """Initialize from the training split only, in full-library rate units."""
+    for i, head in enumerate(decoder.out_modules):
+        b = train.bias(i)
+        if mode == "uniform":
+            b = b.sigmoid().mean().logit().expand_as(b)
+        elif mode != "empirical":
+            raise ValueError("Unknown rate initialization: " + mode)
+        head.fc[-1].bias.copy_(b)
+
+
+@torch.no_grad()
+def initialize_training(net, train):
+    initialize_rates(net.decoder, train, RATE_INIT)
+    # DGD takes one embedding step per epoch. At z=0 the first decoder
+    # weight would receive only shrinkage for the entire first epoch.
+    net.representation.z.normal_(0, TRAIN_Z_SD)
+
+
+def source_variation(predict, val):
+    """Catch constant decoders after reloading. No target or labels used."""
+    ids = np.linspace(0,val[0].shape[0]-1,min(512,val[0].shape[0]),dtype=int)
+    variation = {}
+    for i in range(2):
+        y = predict(i,val[i][ids],val.depth[i][ids])
+        avg = np.linalg.norm(y.mean(0,dtype=np.float64))
+        rel = np.linalg.norm(y.std(0,dtype=np.float64))/avg if avg>0 else 0.
+        target = MODS[1-i]
+        variation[target] = float(rel)
+        if not np.isfinite(rel) or rel < 1e-3:
+            raise RuntimeError(f"multiDGD {target} predictions collapsed on Dev32 (relative SD={rel:.4g})")
+    return variation
+
+
 def fit(train,val,axes,path,smoke):
     x = dataset([sparse.vstack([a,b],format="csr") for a,b in zip(train,val)],axes,
                 ["train"]*train[0].shape[0]+["validation"]*val[0].shape[0],MODS,[np.concatenate(pair) for pair in zip(train.depth,val.depth)])
     # Only use the number of annotated states, never donor-level labels as input.
-    net = DGD(x,parameter_dictionary={"n_components":21},random_seed=42,
+    net = DGD(x,parameter_dictionary=DGD_PARAMS.copy(),random_seed=42,
               save_dir=str(path)+"/",model_name="dgd")
-    assert net.train_set.modalities == MODS and net.param_dict["sd_mean"]==.02
+    assert net.train_set.modalities == MODS and all(net.param_dict[k]==v for k,v in DGD_PARAMS.items())
     assert net.train_set.n_sample==train[0].shape[0] and net.val_set.n_sample==val[0].shape[0]
-    with torch.no_grad():
-        for i,head in enumerate(net.decoder.out_modules):
-            head.fc[-1].bias.copy_(train.bias(i))
+    initialize_training(net, train)
     w = next(net.decoder.parameters())
     before = w.detach().clone()
     net.train(n_epochs=1 if smoke else 500,stop_with="loss",stop_after=10,train_minimum=50)
@@ -48,8 +86,11 @@ def fit(train,val,axes,path,smoke):
                                "modalities","decoder_width","latent_dimension","n_components",
                                "softball_scale","softball_hardness","sd_mean","sd_sd","dirichlet_a"]}),
                path/"inference.pt")
-    return {"epochs":int(net.history["epoch"].nunique()),"batch":128,"gmm":21,
-            "patience":10,"minimum":50,"source_optimization":20}
+    return {"epochs":int(net.history["epoch"].nunique()),"batch":128,"gmm":DGD_PARAMS["n_components"],
+            "patience":10,"minimum":50,"source_optimization":20,
+            "decoder_l1":DGD_PARAMS["decoder_l1"],"rate_init":RATE_INIT,
+            "sd_mean":DGD_PARAMS["sd_mean"],"train_z_sd":TRAIN_Z_SD,
+            "dev_source_relative_sd":None if smoke else source_variation(load(path,axes),val)}
 
 class Predictor(DGD):
     """DGD requires the training modalities but not the individual training embeddings."""

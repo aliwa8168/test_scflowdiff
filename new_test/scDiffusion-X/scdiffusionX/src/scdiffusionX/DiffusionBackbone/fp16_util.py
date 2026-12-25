@@ -140,11 +140,9 @@ def zero_master_grads(master_params):
 
 
 def zero_grad(model_params):
-    for param in model_params:
-        # Taken from https://pytorch.org/docs/stable/_modules/torch/optim/optimizer.html#Optimizer.add_param_group
-        if param.grad is not None:
-            param.grad.detach_()
-            param.grad.zero_()
+    grads = [p.grad.detach_() for p in model_params if p.grad is not None]
+    if grads:
+        th._foreach_zero_(grads)
 
 
 def param_grad_or_zeros(name, param):
@@ -233,15 +231,19 @@ class MixedPrecisionTrainer:
         opt.step()
         return True
 
+    @th.no_grad()
     def _compute_norms(self, grad_scale=1.0):
-        grad_norm = 0.0
-        param_norm = 0.0
-        for p in self.master_params:
-            with th.no_grad():
-                param_norm += th.norm(p, p=2, dtype=th.float32).item() ** 2
-                if p.grad is not None:
-                    grad_norm += th.norm(p.grad, p=2, dtype=th.float32).item() ** 2
-        return np.sqrt(grad_norm) / grad_scale, np.sqrt(param_norm)
+        # Preserve FP32 per-tensor norms and FP64 accumulation. Read both
+        # results together instead of synchronizing after every parameter.
+        params = self.master_params
+        grads = [p.grad for p in params if p.grad is not None]
+        def norm(tensors):
+            if not tensors:
+                return params[0].new_zeros((), dtype=th.float64)
+            per_tensor = th._foreach_norm(tensors, 2, dtype=th.float32)
+            return th.stack(per_tensor).double().square().sum().sqrt()
+        grad, param = th.stack((norm(grads), norm(params))).tolist()
+        return grad / grad_scale, param
 
     def master_params_to_state_dict(self, master_params):
         return master_params_to_state_dict(

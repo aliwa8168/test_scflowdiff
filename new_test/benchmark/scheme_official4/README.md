@@ -1,12 +1,12 @@
 # 统一评价
 
-在服务器 `new_test` 根目录使用 [六模型入口](../five/README.md)。六个模型的训练记录和权重全部验收后，队列调用本目录的 `scheme1.sh`。单独检查评价实现可运行 `bash model/benchmark/scheme_official4/scheme1.sh check`，使用 CPU 和模拟预测数据。
+在服务器 `new_test` 根目录使用 [五模型入口](../five/README.md)。五个模型的训练记录和权重全部验收后，队列调用本目录的 `scheme1.sh`。单独检查评价实现可运行 `bash model/benchmark/scheme_official4/scheme1.sh check`，使用 CPU 和模拟预测数据。
 
 ## CIMA
 
-`common.py` 统一登记六个模型、方向和队列。`evaluation/cohorts.py` 准备 Test78、RNA-only 27 人和 ATAC-only 7 人。默认种子为 42，各方向只推理一次。
+`common.py` 统一登记五个模型、方向和队列。`evaluation/cohorts.py` 准备 Test78、RNA-only 27 人和 ATAC-only 7 人。默认种子为 42，各方向只推理一次。
 
-`run.py` 让 scPopFlow 只输出逐细胞分子率，五个基线由 `worker.py` 在各自环境推理。六者通过 `aggregate.py` 的同一个 GroupPanel 按供体和状态流式计算，不落盘逐细胞矩阵。每个细胞只允许写入一次。
+`run.py` 让 scPopFlow 只输出逐细胞分子率，四个基线由 `worker.py` 在各自环境推理。五者通过 `aggregate.py` 的同一个 GroupPanel 按供体和状态流式计算，不落盘逐细胞矩阵。每个细胞只允许写入一次。
 
 | 输出 | 计算方法 | 使用范围 |
 |---|---|---|
@@ -18,7 +18,7 @@
 
 `clocks.py` 和 `evaluation/immune_age.py` 将生成目标送入对应单模态时钟，并与真实源特征组合后送入融合时钟。生成特征沿用冻结时钟的性别修正、缺失和固定列规则，不拟合校准器。测试集的实测对照沿用锁定表，外部队列仅有实测源，沿用 XAge 原始特征构建方法，包括实测 ATAC 的深度加权。各模型共用实测对照。先锁定预测，再计算年龄误差。
 
-`verified.json` 登记核验通过的结果。单模型恢复不覆盖完整六模型汇总。报告会核对真实对照、原始翻译表和逐供体年龄误差。保留 `retention.py` 的逐路径清理规则，只有登记且经验证的逐细胞文件可在下游结果全部通过后清理。
+`verified.json` 登记核验通过的结果。单模型恢复不覆盖完整五模型汇总。报告会核对真实对照、原始翻译表和逐供体年龄误差。保留 `retention.py` 的逐路径清理规则，只有登记且经验证的逐细胞文件可在下游结果全部通过后清理。
 
 ## OpenProblems
 
